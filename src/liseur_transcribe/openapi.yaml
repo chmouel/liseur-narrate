@@ -1,0 +1,240 @@
+openapi: 3.1.0
+info:
+  title: Liseur Transcribe
+  version: 1.0.0
+  description: |
+    Align an M4B recording with its EPUB on a trusted network. No authentication.
+    Save the returned job ID. Anyone with the ID can access the job.
+servers:
+  - url: /
+security: []
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: Check worker availability and queue depth
+      responses:
+        '200': { $ref: '#/components/responses/Health' }
+        '503': { $ref: '#/components/responses/Health' }
+  /openapi.yaml:
+    get:
+      operationId: getApiSpec
+      summary: Download this API description
+      responses:
+        '200':
+          description: OpenAPI document
+          content:
+            application/yaml:
+              schema: { type: string }
+  /jobs:
+    post:
+      operationId: createJob
+      summary: Upload both files and queue an alignment
+      parameters:
+        - name: language
+          in: query
+          description: Whisper language hint overriding the server default
+          schema: { type: string, pattern: '^[a-z]{2,3}$', example: fr }
+        - $ref: '#/components/parameters/Wait'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [m4b, epub]
+              properties:
+                m4b: { type: string, format: binary }
+                epub: { type: string, format: binary }
+      responses:
+        '202': { $ref: '#/components/responses/Status' }
+        '200': { $ref: '#/components/responses/Transcript' }
+        '400': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Unavailable' }
+        '413': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Mismatch' }
+        '500': { $ref: '#/components/responses/Error' }
+  /jobs/{id}:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      operationId: getJob
+      summary: Get the latest job snapshot
+      responses:
+        '200': { $ref: '#/components/responses/Status' }
+        '404': { $ref: '#/components/responses/Error' }
+  /jobs/{id}/events:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      operationId: streamJob
+      summary: Stream the current job snapshot and subsequent changes
+      responses:
+        '200':
+          description: |
+            Server-sent events. Each data field is a complete JSON Job.
+            Intermediate snapshots may be coalesced. The stream closes on pause,
+            completion, failure, mismatch or shutdown. Reconnect for current state.
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '404': { $ref: '#/components/responses/Error' }
+  /jobs/{id}/pause:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      operationId: pauseJob
+      summary: Pause queued work or drain in-flight chunks
+      responses:
+        '202': { $ref: '#/components/responses/Status' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /jobs/{id}/resume:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      operationId: resumeJob
+      summary: Queue a paused or failed job at the back of the queue
+      responses:
+        '202': { $ref: '#/components/responses/Status' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /jobs/{id}/result:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      operationId: getTranscript
+      summary: Download the completed transcript
+      parameters:
+        - $ref: '#/components/parameters/Wait'
+      responses:
+        '200': { $ref: '#/components/responses/Transcript' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Unavailable' }
+        '422': { $ref: '#/components/responses/Mismatch' }
+components:
+  parameters:
+    JobId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-f0-9]{32}$' }
+    Wait:
+      name: wait
+      in: query
+      description: Set to 1 to wait for the file while the job remains active.
+      schema: { type: integer, enum: [0, 1], default: 0 }
+  responses:
+    Health:
+      description: Worker status and limits. Model availability is checked when processing starts.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status, busy, queued, max_upload_bytes, retention_seconds]
+            properties:
+              status: { type: string, enum: [ok, unavailable] }
+              busy: { type: boolean }
+              queued: { type: integer, minimum: 0 }
+              max_upload_bytes: { type: integer, format: int64 }
+              retention_seconds: { type: integer }
+    Status:
+      description: Job snapshot. Poll active jobs at the suggested interval.
+      headers:
+        Location:
+          schema: { type: string }
+          description: Relative job status URL
+        Retry-After:
+          schema: { type: integer }
+          description: Seconds before polling again, present while active
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Job' }
+    Transcript:
+      description: UTF-8 .transcribe file with one JSON object per line
+      headers:
+        Location:
+          schema: { type: string }
+          description: Relative job status URL
+      content:
+        application/octet-stream:
+          schema: { type: string, format: binary }
+    Unavailable:
+      description: Result unavailable. Check state before retrying.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Job' }
+    Mismatch:
+      description: Pair rejected. Submit a different pair.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Job' }
+    Error:
+      description: Request error
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error_code, error]
+            properties:
+              error_code:
+                type: string
+                enum: [invalid_request, invalid_state, not_found, method_not_allowed, upload_too_large, internal_error, http_error]
+              error: { type: string }
+  schemas:
+    Job:
+      type: object
+      description: Unix timestamps are in seconds. Audio positions are in milliseconds.
+      required: [id, state, stage, language, epub_sha256, created_at, updated_at, queued_at,
+                 started_at, expires_at, queue_position, saved_ms, duration_ms, progress_percent,
+                 speed_x, eta_seconds, wait_reason, alignment, error_code, error, links]
+      properties:
+        id: { type: string, pattern: '^[a-f0-9]{32}$' }
+        state:
+          type: string
+          enum: [queued, running, pausing, paused, done, failed, mismatch]
+        stage:
+          type: [string, 'null']
+          enum: [preparing, checking, transcribing, aligning, null]
+        language: { type: [string, 'null'] }
+        epub_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        created_at: { type: number }
+        updated_at: { type: [number, 'null'] }
+        queued_at: { type: [number, 'null'] }
+        started_at: { type: [number, 'null'] }
+        expires_at: { type: [number, 'null'] }
+        queue_position:
+          type: [integer, 'null']
+          minimum: 1
+          description: One-based among waiting jobs, excluding the running job.
+        saved_ms: { type: integer, minimum: 0 }
+        duration_ms: { type: integer, minimum: 0, description: Zero until known. }
+        progress_percent:
+          type: [number, 'null']
+          minimum: 0
+          maximum: 100
+          description: Audio checkpoint progress. Only state done guarantees a result.
+        speed_x: { type: [number, 'null'], description: Audio seconds per elapsed second since resume. }
+        eta_seconds: { type: [integer, 'null'], description: Estimated remaining transcription time excluding alignment. }
+        wait_reason: { type: [string, 'null'], description: Temporary load delay. Processing resumes automatically. }
+        alignment:
+          type: [object, 'null']
+          required: [passages, matched_text, matched_speech, passage_coverage]
+          properties:
+            passages: { type: integer }
+            matched_text: { type: number, minimum: 0, maximum: 1 }
+            matched_speech: { type: number, minimum: 0, maximum: 1 }
+            passage_coverage: { type: number, minimum: 0, maximum: 1 }
+        error_code: { type: [string, 'null'], enum: [book_mismatch, processing_failed, null] }
+        error: { type: [string, 'null'] }
+        links:
+          type: object
+          description: Relative URLs. Pause and resume links are present only when allowed.
+          required: [status, events, result]
+          properties:
+            status: { type: string }
+            events: { type: string }
+            result: { type: string }
+            pause: { type: string }
+            resume: { type: string }

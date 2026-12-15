@@ -1,0 +1,23 @@
+[project]
+name = "liseur-transcribe"
+version = "0.1.0"
+description = "Local, resumable M4B transcription and EPUB alignment"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "faster-whisper==1.2.1",
+    "sherpa-onnx==1.13.8",
+    "sherpa-onnx-core==1.13.8",
+    "aiohttp>=3.12,<4",
+    "defusedxml>=0.7.1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.11"]
+
+[project.scripts]
+liseur-transcribe = "liseur_transcribe.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
