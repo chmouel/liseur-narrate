@@ -3,6 +3,7 @@ name = "liseur-transcribe"
 version = "0.1.0"
 description = "Local, resumable M4B transcription and EPUB alignment"
 requires-python = ">=3.11"
+license = "MIT"
 dependencies = [
     "numpy>=1.26",
     "faster-whisper==1.2.1",

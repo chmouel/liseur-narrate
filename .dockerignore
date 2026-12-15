@@ -1,0 +1,10 @@
+.git
+.venv
+.pytest_cache
+.ruff_cache
+.github
+docs
+tests
+scripts/setup
+*.transcribe
+*.transcribe.part

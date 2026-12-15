@@ -32,6 +32,24 @@ The default engine uses CPU and GPU together when available. Run
 `uv run --offline liseur-transcribe --help` for engine and load options.
 You can stop a run with Ctrl+C and repeat the command to resume it.
 
+## Container
+
+`ghcr.io/chmouel/liseur-transcribe` is built for amd64 and arm64 on every
+push to `main` and on `v*` tags.
+
+```sh
+scripts/setup hybrid
+docker run --rm -p 8765:8765 \
+  -v "$HOME/.cache/liseur-transcribe:/data/cache" \
+  ghcr.io/chmouel/liseur-transcribe:latest serve
+```
+
+Mount the cache prepared by `scripts/setup` so the models are available. The
+container has no GPU access, so the Vulkan engine is unavailable and the
+default selection falls back to the CPU engine. The entrypoint runs
+`liseur-transcribe`, so pass a subcommand. Without `--bind` the server listens
+on the container's private address, which `-p` forwards.
+
 ## Server
 
 ```sh
@@ -52,3 +70,7 @@ file format. See [Contributing](CONTRIBUTING.md) for development checks.
 The optional [Parakeet model](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
 was trained by NVIDIA and distributed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 Setup uses the sherpa-onnx project's quantized ONNX export.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
