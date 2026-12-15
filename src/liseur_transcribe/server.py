@@ -7,8 +7,10 @@ import hashlib
 import ipaddress
 import json
 import logging
+import os
 import re
 import shutil
+import socket
 import time
 import uuid
 import zipfile
@@ -20,7 +22,7 @@ from pathlib import Path
 from aiohttp import BodyPartReader, web
 
 from .alignment import EpubArchive, Mismatch
-from .cli import transcribe
+from .cli import file_version, transcribe
 from .load import Gate
 from .progress import Progress
 
@@ -90,6 +92,37 @@ class Job:
     queued_at: float | None = None
     started_at: float | None = None
     alignment: dict | None = None
+    local: dict | None = None
+
+
+def unix_request(request):
+    sock = request.transport.get_extra_info("socket")
+    return sock is not None and sock.family == socket.AF_UNIX
+
+
+def local_inputs(data):
+    if not isinstance(data, dict) or not all(
+        isinstance(data.get(k), str) for k in ("epub", "m4b")
+    ):
+        raise web.HTTPBadRequest(text="Expected epub and m4b paths")
+    paths = {}
+    for kind in ("epub", "m4b"):
+        path = Path(data[kind])
+        if not path.is_absolute() or path.suffix.lower() != "." + kind:
+            raise web.HTTPBadRequest(text="Expected absolute EPUB and M4B paths")
+        try:
+            if not path.is_file() or path.is_symlink():
+                raise FileNotFoundError
+            with path.open("rb") as f:
+                if kind == "epub":
+                    digest = hashlib.file_digest(f, "sha256").hexdigest()
+                else:
+                    paths["version"] = file_version(os.fstat(f.fileno()))
+        except OSError as exc:
+            raise web.HTTPUnprocessableEntity(text="Local input unavailable") from exc
+        paths[kind] = str(path)
+    validate_epub(Path(paths["epub"]))
+    return paths, digest
 
 
 class JobProgress(Progress):
@@ -176,6 +209,7 @@ async def upload(request, directory):
 class Jobs:
     def __init__(self, args):
         self.args = args
+        self.instance = uuid.uuid4().hex
         self.root = args.data_dir
         self.jobs = {}
         self.queue = deque()
@@ -271,7 +305,10 @@ class Jobs:
             args = argparse.Namespace(**vars(self.args))
             args.audio = self.directory(job) / "book.m4b"
             args.epub = self.directory(job) / "book.epub"
-            args.output = None
+            if job.local:
+                args.audio = Path(job.local["m4b"])
+                args.epub = Path(job.local["epub"])
+            args.output = self.directory(job) / "book.transcribe"
             args.language = job.language
             self.progress = JobProgress(job, args.mode, self.notify)
             try:
@@ -281,6 +318,7 @@ class Jobs:
                     gate=self.gate,
                     progress=self.progress,
                     epub_sha256=job.epub_sha256,
+                    recording_version=job.local["version"] if job.local else None,
                 )
             except Mismatch as exc:
                 job.error = str(exc)
@@ -332,11 +370,17 @@ class Jobs:
         staging.mkdir(mode=0o700)
         try:
             try:
-                digest = await upload(request, staging)
+                local = None
+                if request.path == "/jobs/local":
+                    if not unix_request(request):
+                        raise web.HTTPNotFound()
+                    local, digest = await asyncio.to_thread(local_inputs, await request.json())
+                else:
+                    digest = await upload(request, staging)
             except ValueError as exc:
-                raise web.HTTPBadRequest(text="Invalid multipart upload") from exc
+                raise web.HTTPBadRequest(text="Invalid job input") from exc
             now = time.time()
-            job = Job(key, language, digest, now, updated_at=now, queued_at=now)
+            job = Job(key, language, digest, now, updated_at=now, queued_at=now, local=local)
             (staging / "job.json").write_text(json.dumps(asdict(job)))
             staging.rename(self.directory(job))
         finally:
@@ -375,8 +419,10 @@ class Jobs:
                 speed = self.progress.speed_x
                 eta = round(max(0, job.duration_ms - job.saved_ms) / 1000 / speed)
                 speed = round(speed, 2)
+        public = asdict(job)
+        del public["local"]
         return {
-            **asdict(job),
+            **public,
             "stage": stage,
             "wait_reason": reason,
             "progress_percent": percent,
@@ -397,6 +443,14 @@ class Jobs:
         if job.state in ACTIVE:
             headers["Retry-After"] = "2"
         return web.json_response(self.snapshot(job), status=status, headers=headers)
+
+    async def delete(self, request):
+        job = self.find(request)
+        if job.state in ACTIVE:
+            raise web.HTTPConflict(text="Job is still active")
+        shutil.rmtree(self.directory(job))
+        del self.jobs[job.id]
+        return web.Response(status=204)
 
     async def status(self, request):
         return self.response(self.find(request))
@@ -430,6 +484,10 @@ class Jobs:
         ready = not self.stopping and not self.worker_task.done()
         return web.json_response(
             {
+                "service": "liseur-transcribe",
+                "api_version": 1,
+                "instance_id": self.instance,
+                "transfers": ["upload", "local"] if unix_request(request) else ["upload"],
                 "status": "ok" if ready else "unavailable",
                 "busy": self.progress is not None,
                 "queued": len(self.queue),
@@ -488,7 +546,9 @@ class Jobs:
         app.router.add_get("/healthz", self.health)
         app.router.add_get("/openapi.yaml", self.spec)
         app.router.add_post("/jobs", self.create)
+        app.router.add_post("/jobs/local", self.create)
         app.router.add_get("/jobs/{id}", self.status)
+        app.router.add_delete("/jobs/{id}", self.delete)
         app.router.add_get("/jobs/{id}/events", self.events)
         app.router.add_post("/jobs/{id}/{action:pause|resume}", self.control)
         app.router.add_get("/jobs/{id}/result", self.result)
@@ -496,7 +556,15 @@ class Jobs:
 
 
 def serve(args):
+    path = args.socket
+    if path is None:
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        base = Path(runtime) if runtime else Path.home() / ".local/share"
+        path = base / "liseur-transcribe.sock"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.umask(0o007 if args.socket else 0o077)
     web.run_app(
-        Jobs(args).app(), host=args.bind, port=args.port, handler_cancellation=True
+        Jobs(args).app(), host=args.bind, port=args.port, path=str(path),
+        handler_cancellation=True,
     )
     return 0

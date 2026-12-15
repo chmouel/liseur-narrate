@@ -61,9 +61,27 @@ curl -fsS -X POST "$base/jobs/$id/resume"
   `~/.local/share/liseur-transcribe/jobs`). Running and queued jobs
   automatically restart. Manually paused jobs stay paused. Interrupted
   uploads must be sent again.
-- The server removes inputs, checkpoints and results 24 hours after
-  completion, failure or pause. Cleanup runs on startup and once a minute.
-  Queued and running jobs are protected.
+- The server deletes uploads, checkpoints and results 24 hours after
+  completion, failure or pause. To remove them sooner, run
+  `curl -fsS -X DELETE "$base/jobs/$id"`. Active jobs return HTTP 409.
+
+### Local files
+
+If the server can read both files, submit their absolute paths over the
+Unix socket. Keep them in place until the job finishes. Cleanup leaves
+the originals alone.
+
+```sh
+socket="${XDG_RUNTIME_DIR:-$HOME/.local/share}/liseur-transcribe.sock"
+curl -fsS --unix-socket "$socket" \
+  -H 'Content-Type: application/json' \
+  -d '{"epub":"/books/Book.epub","m4b":"/books/Book.m4b"}' \
+  http://localhost/jobs/local
+```
+
+Use `serve --socket PATH` to change the socket location. Anyone with
+access to the socket can submit files the server can read. If the server
+returns HTTP 422 for an inaccessible path, upload both files instead.
 
 ## Progress and logging
 

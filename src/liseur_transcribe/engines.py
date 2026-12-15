@@ -13,7 +13,10 @@ from pathlib import Path
 import numpy as np
 
 CACHE = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache")) / "liseur-transcribe"
-PARAKEET = CACHE / "models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
+PARAKEET = Path(
+    os.getenv("LISEUR_PARAKEET_MODEL_DIR")
+    or CACHE / "models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
+)
 GGML = CACHE / "models/ggml-small-q5_1.bin"
 WHISPER_CLI = CACHE / "bin/whisper-cli"
 RATE = 16000

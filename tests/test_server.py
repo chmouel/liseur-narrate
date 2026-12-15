@@ -199,3 +199,93 @@ def test_rejects_mismatched_upload(tmp_path, monkeypatch, epub):
             assert (await direct.json())["state"] == "mismatch"
 
     asyncio.run(scenario())
+
+
+def test_local_socket_and_cleanup(tmp_path, monkeypatch, epub):
+    import tempfile
+
+    from aiohttp import ClientSession, UnixConnector
+
+    book = tmp_path / "source.epub"
+    book.write_bytes(epub)
+    audio_path = tmp_path / "source.m4b"
+    audio_path.write_bytes(b"audio")
+    data = {"epub": str(book), "m4b": str(audio_path)}
+
+    def transcribe(args, **kw):
+        assert args.audio == audio_path and args.epub == book
+        assert args.output.parent.parent == tmp_path
+        args.output.write_text('{"alignment":{},"duration_ms":100}')
+        return 0
+
+    monkeypatch.setattr(server, "transcribe", transcribe)
+
+    async def run(path):
+        service = jobs(tmp_path)
+        async with TestClient(TestServer(service.app())) as tcp:
+            health = await (await tcp.get("/healthz")).json()
+            assert (await tcp.post("/jobs/local", json=data)).status == 404
+            site = server.web.UnixSite(tcp.server.runner, path)
+            await site.start()
+            async with ClientSession(
+                "http://localhost", connector=UnixConnector(path=path)
+            ) as local:
+                info = await (await local.get("/healthz")).json()
+                assert info["instance_id"] == health["instance_id"]
+                assert "local" in info["transfers"]
+                missing = dict(data, m4b=str(tmp_path / "missing.m4b"))
+                assert (await local.post("/jobs/local", json=missing)).status == 422
+                response = await local.post("/jobs/local", json=data)
+                assert response.status == 202
+                job = await response.json()
+                assert str(tmp_path) not in str(job)
+                url = job["links"]["status"]
+                await until(tcp, url, "done")
+                assert (await tcp.delete(url)).status == 204
+                assert (await tcp.get(url)).status == 404
+                assert not list(tmp_path.glob("job-*"))
+                assert audio_path.read_bytes() == b"audio" and book.read_bytes() == epub
+
+    with tempfile.TemporaryDirectory() as directory:
+        asyncio.run(run(directory + "/test.sock"))
+
+
+def test_container_model_setup(tmp_path, monkeypatch):
+    import sys
+
+    from liseur_transcribe import cli
+
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["liseur-transcribe", "serve"])
+    monkeypatch.setattr(server, "serve", lambda args: 0)
+    monkeypatch.setattr(engines, "PARAKEET", tmp_path)
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, check: calls.append(cmd))
+    monkeypatch.delenv("LISEUR_PARAKEET_MODEL_DIR", raising=False)
+    monkeypatch.setenv("LISEUR_SETUP_PARAKEET", "1")
+    assert cli.main() == 0
+    assert calls == [["liseur-transcribe-setup", "parakeet"]]
+    calls.clear()
+    monkeypatch.setenv("LISEUR_SETUP_PARAKEET", "0")
+    assert cli.main() == 0
+    monkeypatch.setenv("LISEUR_SETUP_PARAKEET", "1")
+    monkeypatch.setenv("LISEUR_PARAKEET_MODEL_DIR", "/model")
+    assert cli.main() == 0
+    monkeypatch.delenv("LISEUR_PARAKEET_MODEL_DIR")
+    (tmp_path / "encoder.int8.onnx").touch()
+    assert cli.main() == 0
+    assert not calls
+
+
+def test_replaced_local_recording_fails_before_decoding(tmp_path, epub, monkeypatch):
+    book = tmp_path / "source.epub"
+    book.write_bytes(epub)
+    recording = tmp_path / "source.m4b"
+    recording.write_bytes(b"first")
+    paths, digest = server.local_inputs({"epub": str(book), "m4b": str(recording)})
+    replacement = tmp_path / "replacement.m4b"
+    replacement.write_bytes(b"other")
+    replacement.replace(recording)
+    args = argparse.Namespace(audio=recording, epub=book, output=None, mode="quiet")
+    monkeypatch.setattr(audio, "describe", lambda _: pytest.fail("decoded replacement"))
+    with pytest.raises(ValueError, match="Recording changed"):
+        server.transcribe(args, epub_sha256=digest, recording_version=paths["version"])

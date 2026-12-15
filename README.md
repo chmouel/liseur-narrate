@@ -1,10 +1,7 @@
 # liseur-transcribe
 
-liseur-transcribe aligns an M4B audiobook with its matching EPUB. It is a
-lightweight alternative to Storyteller's alignment workflow, designed for
-efficient local processing. It produces a compact `.transcribe` file with
-timed words and passages, leaving the original files separate instead of
-creating a large EPUB 3 with embedded audio.
+liseur-transcribe matches an M4B audiobook to an EPUB and writes word
+and passage timings to a `.transcribe` file. Both originals stay intact.
 
 ## Install and run
 
@@ -34,21 +31,19 @@ You can stop a run with Ctrl+C and repeat the command to resume it.
 
 ## Container
 
-`ghcr.io/chmouel/liseur-transcribe` is built for amd64 and arm64 on every
-push to `main` and on `v*` tags.
-
 ```sh
-scripts/setup hybrid
-docker run --rm -p 8765:8765 \
-  -v "$HOME/.cache/liseur-transcribe:/data/cache" \
+docker run --rm -p 127.0.0.1:8765:8765 \
+  -v transcribe-data:/data \
+  -v transcribe-models:/data/cache/liseur-transcribe \
   ghcr.io/chmouel/liseur-transcribe:latest serve
 ```
 
-Mount the cache prepared by `scripts/setup` so the models are available. The
-container has no GPU access, so the Vulkan engine is unavailable and the
-default selection falls back to the CPU engine. The entrypoint runs
-`liseur-transcribe`, so pass a subcommand. Without `--bind` the server listens
-on the container's private address, which `-p` forwards.
+The container downloads Parakeet once into `transcribe-models` and keeps
+jobs in `transcribe-data`. Set `-e LISEUR_SETUP_PARAKEET=0` to skip downloads.
+
+To use your own model, add `-v /srv/models/parakeet:/model:ro` and
+`-e LISEUR_PARAKEET_MODEL_DIR=/model`. Mount the directory containing
+the three int8 ONNX files and `tokens.txt`.
 
 ## Server
 
@@ -57,6 +52,7 @@ uv run --offline liseur-transcribe serve --bind 127.0.0.1 --port 8765
 ```
 
 The server has no authentication or TLS. Use it only on a trusted network.
+[Liseur Sync](https://github.com/chmouel/liseur-sync) finds it on port 8765.
 
 ```sh
 curl -fS -F 'm4b=@Book.m4b' -F 'epub=@Book.epub' \

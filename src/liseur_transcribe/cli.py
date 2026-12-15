@@ -147,7 +147,11 @@ def align_chunks(path, book, chunks, workers, gate, progress):
     return chunks, cues, summary
 
 
-def transcribe(args, *, gate=None, progress=None, epub_sha256=None):
+def file_version(stat):
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def transcribe(args, *, gate=None, progress=None, epub_sha256=None, recording_version=None):
     output = args.output or args.audio.with_suffix(".transcribe")
     partial = output.with_name(output.name + ".part")
     if output.exists():
@@ -158,7 +162,9 @@ def transcribe(args, *, gate=None, progress=None, epub_sha256=None):
     ):
         raise ValueError("Invalid partial file path")
     started = time.monotonic()
-    original = args.audio.stat()
+    original = file_version(args.audio.stat())
+    if recording_version is not None and original != recording_version:
+        raise ValueError("Recording changed since submission")
     progress = progress or Progress(args.mode)
     book = alignment.Book(args.epub)
     if epub_sha256 and book.digest != epub_sha256:
@@ -211,10 +217,7 @@ def transcribe(args, *, gate=None, progress=None, epub_sha256=None):
             raise
         if gate.stopping:
             return 130
-        if (
-            args.audio.stat().st_mtime_ns != original.st_mtime_ns
-            or args.audio.stat().st_size != original.st_size
-        ):
+        if file_version(args.audio.stat()) != original:
             raise ValueError("Recording changed during transcription")
         alignment.publish(dict(header, alignment=summary), chunks, cues, output)
         progress.message(
@@ -240,6 +243,7 @@ def main():
         from .server import private_ip, serve
 
         parser.add_argument("--bind", type=private_ip, default="127.0.0.1")
+        parser.add_argument("--socket", type=Path, help="Local job Unix socket")
         parser.add_argument("--port", type=int, default=8765)
         parser.add_argument(
             "--data-dir",
@@ -329,6 +333,14 @@ def main():
         parser.error("Load limits must be 0..100")
     try:
         if serving:
+            if (
+                os.getenv("LISEUR_SETUP_PARAKEET") == "1"
+                and args.engine in ("auto", "parakeet", "hybrid")
+                and not args.ggml
+                and not os.getenv("LISEUR_PARAKEET_MODEL_DIR")
+                and not (engines.PARAKEET / "encoder.int8.onnx").is_file()
+            ):
+                subprocess.run(["liseur-transcribe-setup", "parakeet"], check=True)
             return serve(args)
         return transcribe(args)
     except KeyboardInterrupt:

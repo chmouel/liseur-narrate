@@ -5,6 +5,5 @@
 .github
 docs
 tests
-scripts/setup
 *.transcribe
 *.transcribe.part

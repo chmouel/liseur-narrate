@@ -55,7 +55,33 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Mismatch' }
         '500': { $ref: '#/components/responses/Error' }
+  /jobs/local:
+    post:
+      operationId: createLocalJob
+      summary: Queue existing files over the Unix socket only
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [epub, m4b]
+              properties:
+                epub: { type: string, description: Absolute EPUB path }
+                m4b: { type: string, description: Absolute M4B path }
+      responses:
+        '202': { $ref: '#/components/responses/Status' }
+        '400': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /jobs/{id}:
+    delete:
+      operationId: deleteJob
+      summary: Remove a finished or paused job and its working files
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
     parameters:
       - $ref: '#/components/parameters/JobId'
     get:
@@ -132,8 +158,12 @@ components:
         application/json:
           schema:
             type: object
-            required: [status, busy, queued, max_upload_bytes, retention_seconds]
+            required: [service, api_version, instance_id, transfers, status, busy, queued, max_upload_bytes, retention_seconds]
             properties:
+              service: { type: string, const: liseur-transcribe }
+              api_version: { type: integer, const: 1 }
+              instance_id: { type: string }
+              transfers: { type: array, items: { type: string, enum: [upload, local] } }
               status: { type: string, enum: [ok, unavailable] }
               busy: { type: boolean }
               queued: { type: integer, minimum: 0 }

@@ -58,15 +58,19 @@ RUN rm -rf /usr/local/lib/python3.12/ensurepip \
 
 COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
 COPY --from=build /app/.venv /app/.venv
+COPY scripts/setup /usr/local/bin/liseur-transcribe-setup
 COPY scripts/container-entrypoint.sh /usr/local/bin/container-entrypoint
 
 # Models cached by scripts/setup and server job state both live under $HOME.
 ENV HOME=/data \
     XDG_CACHE_HOME=/data/cache \
     PATH=/app/.venv/bin:$PATH \
+    LISEUR_SETUP_PARAKEET=1 \
     PYTHONUNBUFFERED=1
 
-RUN mkdir -p /data/cache
+RUN apt-get update && apt-get install -y --no-install-recommends curl bzip2 ca-certificates libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* && mkdir -p /data/cache \
+    && python3 -c "import sherpa_onnx"
 VOLUME /data
 
 EXPOSE 8765
