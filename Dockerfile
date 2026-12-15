@@ -42,12 +42,7 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-install-project
-
-COPY README.md LICENSE ./
-COPY src ./src
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable \
+    uv sync --locked --no-dev --no-install-project \
  && find /app/.venv -type d -name tests -prune -exec rm -rf {} +
 
 
@@ -58,8 +53,6 @@ RUN rm -rf /usr/local/lib/python3.12/ensurepip \
 
 COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
 COPY --from=build /app/.venv /app/.venv
-COPY scripts/setup /usr/local/bin/liseur-transcribe-setup
-COPY scripts/container-entrypoint.sh /usr/local/bin/container-entrypoint
 
 # Models cached by scripts/setup and server job state both live under $HOME.
 ENV HOME=/data \
@@ -71,6 +64,15 @@ ENV HOME=/data \
 RUN apt-get update && apt-get install -y --no-install-recommends curl bzip2 ca-certificates libstdc++6 \
     && rm -rf /var/lib/apt/lists/* && mkdir -p /data/cache \
     && python3 -c "import sherpa_onnx"
+
+# Keep application updates separate from the large inference dependencies.
+COPY scripts/setup /usr/local/bin/liseur-transcribe-setup
+COPY scripts/container-entrypoint.sh /usr/local/bin/container-entrypoint
+RUN --mount=from=build,source=/usr/local/bin/uv,target=/usr/local/bin/uv \
+    --mount=type=bind,target=/src \
+    UV_PROJECT_ENVIRONMENT=/app/.venv uv sync --project /src --locked --no-dev --no-editable --no-cache \
+ && liseur-transcribe serve --help >/dev/null
+
 VOLUME /data
 
 EXPOSE 8765
