@@ -8,16 +8,39 @@ import re
 import tempfile
 import unicodedata
 import zipfile
+import zlib
 from bisect import bisect_left
 from difflib import SequenceMatcher
+from html.entities import entitydefs
 from urllib.parse import unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 
-from defusedxml.ElementTree import fromstring
+import html5lib
+from defusedxml.ElementTree import DefusedXMLParser, fromstring
 
 from .transcript import write_line
 
-BLOCKS = {"p", "li", "div", "br", "h1", "h2", "h3", "h4", "h5", "h6"}
+BLOCKS = {
+    "p",
+    "li",
+    "div",
+    "br",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "section",
+    "article",
+    "blockquote",
+    "pre",
+    "dt",
+    "dd",
+    "td",
+    "th",
+    "figcaption",
+}
 NOTES = {"footnote", "endnote", "noteref"}
 N = 5
 
@@ -35,70 +58,155 @@ def visible_text(body):
             blocks.append(block)
         pending.clear()
 
-    def walk(el):
-        name = el.tag.split("}")[-1]
-        roles = el.get("{http://www.idpf.org/2007/ops}type", "").split()
+    stack = [(body, False)]
+    while stack:
+        el, closing = stack.pop()
+        name = el.tag.split("}")[-1].lower() if isinstance(el.tag, str) else None
+        if closing:
+            if name in BLOCKS:
+                flush()
+            pending.append(el.tail or "")
+            continue
+        roles = el.get(
+            "{http://www.idpf.org/2007/ops}type", el.get("epub:type", "")
+        ).split()
         if (
-            name in {"head", "script", "style", "template"}
+            name in {None, "head", "script", "style", "template"}
             or "hidden" in el.attrib
             or el.get("aria-hidden") == "true"
             or NOTES.intersection(roles)
         ):
-            return
+            pending.append(el.tail or "")
+            continue
         if name in BLOCKS:
             flush()
         pending.append(el.text or "")
-        for child in el:
-            walk(child)
-            pending.append(child.tail or "")
-        if name in BLOCKS:
-            flush()
+        stack.append((el, True))
+        stack.extend((child, False) for child in reversed(el))
 
-    walk(body)
     flush()
     return "\n".join(blocks)
 
 
+def chapter_text(data):
+    try:
+        # Let Expat report undeclared names to ElementTree's local table.
+        # External resources and document-defined entities remain forbidden.
+        parser = DefusedXMLParser()
+        parser.parser.UseForeignDTD(True)
+        parser.entity.update(entitydefs)
+        parser.feed(data)
+        root = parser.close()
+    except (ParseError, LookupError):
+        pass
+    else:
+        body = root.find(".//{*}body")
+        if body is not None:
+            return visible_text(body)
+
+    # Older EPUBs often rely on XHTML DTD entities or contain loose HTML.
+    declaration = re.match(
+        rb"""\s*<\?xml\s+[^?]*?encoding\s*=\s*["']([\w.-]+)""", data, re.IGNORECASE
+    )
+    encoding = declaration[1].decode("ascii") if declaration else None
+    root = html5lib.parse(
+        data, likely_encoding=encoding, default_encoding="utf-8", useChardet=False
+    )
+    body = root.find(".//{*}body")
+    return visible_text(body) if body is not None else ""
+
+
+class EpubArchive:
+    def __init__(self, book):
+        self.book = book
+        self.remaining = 32 << 20
+        self.aliases = {}
+        for name in book.namelist():
+            key = self.key(name)
+            self.aliases[key] = None if key in self.aliases else name
+
+    @staticmethod
+    def key(name):
+        path = posixpath.normpath(name.replace("\\", "/")).lstrip("/")
+        return unicodedata.normalize("NFC", path).casefold()
+
+    def resolve(self, name):
+        try:
+            return self.book.getinfo(name).filename
+        except KeyError:
+            return self.aliases.get(self.key(name))
+
+    def read(self, href):
+        size = self.book.getinfo(href).file_size
+        self.remaining -= size
+        if size > 8 << 20 or self.remaining < 0:
+            raise ValueError("EPUB text exceeds size limit")
+        try:
+            return self.book.read(href)
+        except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
+            raise ValueError(f"Cannot read EPUB entry {href!r}: {exc}") from exc
+
+    def package(self):
+        container = self.resolve("META-INF/container.xml")
+        if container:
+            try:
+                root = fromstring(self.read(container))
+            except (ParseError, LookupError):
+                pass
+            else:
+                for entry in root.findall(".//{*}rootfile"):
+                    name = entry.get("full-path", "").strip()
+                    opf = self.resolve(name) or self.resolve(unquote(name))
+                    if opf:
+                        return opf
+        # A single package is unambiguous even if the container is damaged.
+        candidates = [n for n in self.book.namelist() if n.lower().endswith(".opf")]
+        if len(candidates) == 1:
+            return candidates[0]
+        raise ValueError("Cannot identify the EPUB package document")
+
+
 def read_book(path):
     chapters = {}
-    remaining = 32 << 20
     try:
         with zipfile.ZipFile(path) as book:
-
-            def xml(href):
-                nonlocal remaining
-                size = book.getinfo(href).file_size
-                remaining -= size
-                if size > 8 << 20 or remaining < 0:
-                    raise ValueError("EPUB text exceeds size limit")
-                return fromstring(book.read(href))
-
-            container = xml("META-INF/container.xml")
-            opf = container.findall(".//{*}rootfile")[0].attrib["full-path"]
-            package = xml(opf)
+            archive = EpubArchive(book)
+            opf = archive.package()
+            try:
+                package = fromstring(archive.read(opf))
+            except (ParseError, LookupError) as e:
+                raise ValueError(f"Invalid EPUB package {opf!r}: {e}") from e
+            base = posixpath.dirname(opf.replace("\\", "/"))
             items = {
-                i.attrib["id"]: i for i in package.findall("./{*}manifest/{*}item")
+                i.get("id"): i
+                for i in package.findall("./{*}manifest/{*}item")
+                if i.get("id")
             }
             for ref in package.findall("./{*}spine/{*}itemref"):
-                item = items[ref.attrib["idref"]]
-                if (
-                    item.get("media-type") != "application/xhtml+xml"
-                    or ref.get("linear") == "no"
-                ):
+                item = items.get(ref.get("idref"))
+                if item is None or ref.get("linear", "").lower() == "no":
                     continue
-                link = urlsplit(item.attrib["href"])
-                if link.scheme or link.netloc:
+                try:
+                    link = urlsplit(item.get("href", "").strip().replace("\\", "/"))
+                except ValueError:
                     continue
-                href = posixpath.normpath(
-                    posixpath.join(posixpath.dirname(opf), unquote(link.path))
+                if link.scheme or link.netloc or not link.path:
+                    continue
+                media = item.get("media-type", "").split(";")[0].strip().lower()
+                if media not in {
+                    "application/xhtml+xml",
+                    "text/html",
+                } and not link.path.lower().endswith((".html", ".htm", ".xhtml")):
+                    continue
+                target = unquote(link.path).replace("\\", "/")
+                href = archive.resolve(
+                    posixpath.normpath(posixpath.join(base, target)).lstrip("/")
                 )
-                if href in chapters:
+                if not href or href in chapters:
                     continue
-                body = xml(href).find(".//{*}body")
-                if body is not None:
-                    chapters[href] = visible_text(body)
-    except (zipfile.BadZipFile, ParseError, KeyError, IndexError, RuntimeError) as e:
-        raise ValueError("Invalid EPUB reading order or XHTML") from e
+                chapters[href] = chapter_text(archive.read(href))
+    except zipfile.BadZipFile as e:
+        raise ValueError("Invalid or damaged EPUB archive") from e
     if not any(chapters.values()):
         raise ValueError("EPUB has no readable chapters")
     return chapters

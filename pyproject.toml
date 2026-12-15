@@ -10,6 +10,7 @@ dependencies = [
     "sherpa-onnx-core==1.13.8",
     "aiohttp>=3.12,<4",
     "defusedxml>=0.7.1",
+    "html5lib>=1.1",
 ]
 
 [dependency-groups]

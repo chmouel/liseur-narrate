@@ -44,9 +44,11 @@ Uncertain passages are left out. A mismatch stops the job without publishing
 a transcript. Abridgements, translations, noisy recordings and books without
 word separators can fail these checks even if the titles match.
 
-The reader extracts linear XHTML spine documents from the EPUB. It limits
-individual XML documents to 8 MiB, total XML to 32 MiB and the book to
-600,000 tokens.
+The reader follows the EPUB spine, skipping missing and non-linear entries.
+It resolves standard XHTML entities locally and falls back to HTML parsing
+for malformed chapters. If the container is missing or broken, the reader
+can recover the reading order from a single OPF file. It limits individual
+documents to 8 MiB, total text input to 32 MiB and the book to 600,000 tokens.
 
 ## Private HTTP server
 

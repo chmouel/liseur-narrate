@@ -19,7 +19,7 @@ from pathlib import Path
 
 from aiohttp import BodyPartReader, web
 
-from .alignment import Mismatch
+from .alignment import EpubArchive, Mismatch
 from .cli import transcribe
 from .load import Gate
 from .progress import Progress
@@ -128,13 +128,14 @@ class JobProgress(Progress):
 def validate_epub(path):
     try:
         with zipfile.ZipFile(path) as book:
-            book.getinfo("META-INF/container.xml")
+            archive = EpubArchive(book)
             if (
                 book.getinfo("mimetype").file_size == 20
-                and book.read("mimetype") == b"application/epub+zip"
+                and archive.read("mimetype") == b"application/epub+zip"
             ):
+                archive.package()
                 return
-    except (zipfile.BadZipFile, KeyError, RuntimeError):
+    except (zipfile.BadZipFile, KeyError, RuntimeError, ValueError):
         pass
     raise web.HTTPBadRequest(text="Invalid EPUB")
 
