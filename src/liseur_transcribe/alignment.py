@@ -1,7 +1,6 @@
 """Align timed speech to canonical EPUB text in reading order."""
 
 import hashlib
-import json
 import os
 import posixpath
 import re
@@ -12,6 +11,7 @@ import zlib
 from bisect import bisect_left
 from difflib import SequenceMatcher
 from html.entities import entitydefs
+from itertools import pairwise
 from urllib.parse import unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 
@@ -176,6 +176,8 @@ def read_book(path):
                 package = fromstring(archive.read(opf))
             except (ParseError, LookupError) as e:
                 raise ValueError(f"Invalid EPUB package {opf!r}: {e}") from e
+            language = package.findtext("./{*}metadata/{*}language", "").strip()
+            language = language.split("-")[0].lower()
             base = posixpath.dirname(opf.replace("\\", "/"))
             items = {
                 i.get("id"): i
@@ -209,7 +211,7 @@ def read_book(path):
         raise ValueError("Invalid or damaged EPUB archive") from e
     if not any(chapters.values()):
         raise ValueError("EPUB has no readable chapters")
-    return chapters
+    return chapters, language if re.fullmatch("[a-z]{2,3}", language) else None
 
 
 def tokens(text):
@@ -284,7 +286,8 @@ class Book:
             self.digest = hashlib.file_digest(f, "sha256").hexdigest()
         self.words = []
         self.passages = []
-        for href, text in read_book(path).items():
+        chapters, self.language = read_book(path)
+        for href, text in chapters.items():
             for start, end, quote in spans(text):
                 a = len(self.words)
                 self.words.extend(tokens(quote))
@@ -356,25 +359,39 @@ class Book:
             "passages": len(cues),
         }
 
+    def retry_ranges(self, chunks, cues):
+        # A pause or bonus recording alone is not evidence of missed text.
+        bounds = {(h, start): (a, b) for a, b, h, start, _, _ in self.passages}
+        ends = [c["end_ms"] for c in chunks]
+        ranges = {}
+        for prev, following in pairwise(cues):
+            start, end = prev["end_ms"], following["start_ms"]
+            if end - start < 8000:
+                continue
+            a = bounds[prev["href"], prev["start_offset"]][1]
+            b = bounds[following["href"], following["start_offset"]][0]
+            if b - a < N:
+                continue
+            i = bisect_left(ends, start + 5000)
+            while i < len(chunks) and chunks[i]["start_ms"] <= end - 5000:
+                ranges.setdefault(i, []).append((a, b))
+                i += 1
+        return ranges
 
-def publish(book, checkpoint, output):
-    checkpoint.seek(0)
-    header = json.loads(next(checkpoint))
-    cues, summary = book.align(
-        w for line in checkpoint for w in json.loads(line)["words"]
-    )
-    header["alignment"] = summary
-    checkpoint.seek(0)
-    next(checkpoint)
+    def gap_matches(self, chunk, ranges):
+        speech = tokens(" ".join(w["text"] for w in chunk["words"]))
+        hits = {self.index.get(key) for key in phrases(speech)} - {None}
+        return sum(any(a <= i < b for a, b in ranges) for i in hits)
+
+
+def publish(header, chunks, cues, output):
     with tempfile.NamedTemporaryFile(dir=output.parent) as tmp:
         write_line(tmp, header)
         i = 0
-        for line in checkpoint:
-            chunk = json.loads(line)
+        for chunk in chunks:
             start = i
             while i < len(cues) and cues[i]["start_ms"] < chunk["end_ms"]:
                 i += 1
             chunk["passages"] = cues[start:i]
             write_line(tmp, chunk)
         os.link(tmp.name, output)
-    return summary

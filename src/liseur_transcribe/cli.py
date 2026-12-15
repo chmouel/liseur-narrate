@@ -1,10 +1,12 @@
 import argparse
+import json
 import os
 import subprocess
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
+from copy import copy
 from pathlib import Path
 
 from . import alignment, audio, engines
@@ -86,6 +88,65 @@ def check_pair(path, duration, book, worker, gate):
     )
 
 
+def retry_gaps(path, book, chunks, cues, workers, gate, progress):
+    replacements = {}
+    attempts = 0
+    for i, ranges in book.retry_ranges(chunks, cues).items():
+        chunk = chunks[i]
+        worker = next((w for w in workers if w.name != chunk["engine"]), workers[0])
+        if book.language and getattr(worker, "language", "") in (None, "auto"):
+            worker = copy(worker)
+            worker.language = book.language
+        elif worker.name == chunk["engine"]:
+            continue
+        gate.wait()
+        if gate.stopping:
+            return {}
+        if not attempts:
+            progress.message("Retrying gaps in the EPUB alignment…")
+        attempts += 1
+        start, end = chunk["start_ms"], chunk["end_ms"]
+        try:
+            seconds = (end - start + 999) // 1000
+            with closing(
+                audio.chunks(path, start, seconds, [{"end_ms": end}])
+            ) as source:
+                clip = next(source, None)
+            if not clip or clip[1] != end:
+                continue
+            candidate = recognize(worker, *clip)
+        except (
+            OSError,
+            RuntimeError,
+            ValueError,
+            subprocess.CalledProcessError,
+        ) as exc:
+            progress.message(f"Retry failed at {start} ms: {exc}")
+            continue
+        if book.gap_matches(candidate, ranges) > book.gap_matches(chunk, ranges):
+            replacements[i] = candidate
+    if attempts:
+        progress.message(f"Retried {attempts} chunks")
+    return replacements
+
+
+def align_chunks(path, book, chunks, workers, gate, progress):
+    cues, summary = book.align(w for c in chunks for w in c["words"])
+    replacements = retry_gaps(path, book, chunks, cues, workers, gate, progress)
+    if replacements:
+        revised = [replacements.get(i, c) for i, c in enumerate(chunks)]
+        try:
+            new_cues, new_summary = book.align(w for c in revised for w in c["words"])
+        except alignment.Mismatch:
+            return chunks, cues, summary
+        old = {(p["href"], p["start_offset"]) for p in cues}
+        new = {(p["href"], p["start_offset"]) for p in new_cues}
+        if old < new and new_summary["matched_text"] >= summary["matched_text"]:
+            progress.message(f"Recovered {len(new) - len(old)} passages")
+            return revised, new_cues, new_summary
+    return chunks, cues, summary
+
+
 def transcribe(args, *, gate=None, progress=None, epub_sha256=None):
     output = args.output or args.audio.with_suffix(".transcribe")
     partial = output.with_name(output.name + ".part")
@@ -137,17 +198,25 @@ def transcribe(args, *, gate=None, progress=None, epub_sha256=None):
             return 130
         if not end:
             raise ValueError("Recording contains no audio")
+        progress.stage("aligning", info["duration_ms"])
+        f.seek(0)
+        next(f)
+        chunks = [json.loads(line) for line in f]
+        try:
+            chunks, cues, summary = align_chunks(
+                args.audio, book, chunks, workers, gate, progress
+            )
+        except alignment.Mismatch:
+            partial.unlink()
+            raise
+        if gate.stopping:
+            return 130
         if (
             args.audio.stat().st_mtime_ns != original.st_mtime_ns
             or args.audio.stat().st_size != original.st_size
         ):
             raise ValueError("Recording changed during transcription")
-        progress.stage("aligning", info["duration_ms"])
-        try:
-            summary = alignment.publish(book, f, output)
-        except alignment.Mismatch:
-            partial.unlink()
-            raise
+        alignment.publish(dict(header, alignment=summary), chunks, cues, output)
         progress.message(
             f"{summary['passages']} matched passages · {summary['passage_coverage']:.1%} text coverage"
         )
