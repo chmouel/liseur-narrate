@@ -84,7 +84,7 @@ def check_pair(path, duration, book, worker, gate):
             ):
                 return
     raise alignment.Mismatch(
-        "EPUB/M4B mismatch: no reliable shared phrases in three audio samples"
+        "EPUB/audio mismatch: no reliable shared phrases in three audio samples"
     )
 
 
@@ -156,13 +156,19 @@ def transcribe(args, *, gate=None, progress=None, epub_sha256=None, recording_ve
     partial = output.with_name(output.name + ".part")
     if output.exists():
         raise ValueError(f"{output} already exists. Choose a new output with -o")
-    if partial.is_symlink() or partial.resolve() in (
-        args.audio.resolve(),
-        args.epub.resolve(),
+    tracks = isinstance(args.audio, audio.Tracks)
+    paths = args.audio.paths if tracks else [args.audio]
+    if partial.is_symlink() or any(
+        partial.resolve() == p.resolve() for p in [*paths, args.epub]
     ):
         raise ValueError("Invalid partial file path")
     started = time.monotonic()
-    original = file_version(args.audio.stat())
+
+    def version():
+        versions = [file_version(p.stat()) for p in paths]
+        return versions if tracks else versions[0]
+
+    original = version()
     if recording_version is not None and original != recording_version:
         raise ValueError("Recording changed since submission")
     progress = progress or Progress(args.mode)
@@ -217,7 +223,7 @@ def transcribe(args, *, gate=None, progress=None, epub_sha256=None, recording_ve
             raise
         if gate.stopping:
             return 130
-        if file_version(args.audio.stat()) != original:
+        if version() != original:
             raise ValueError("Recording changed during transcription")
         alignment.publish(dict(header, alignment=summary), chunks, cues, output)
         progress.message(

@@ -289,3 +289,72 @@ def test_replaced_local_recording_fails_before_decoding(tmp_path, epub, monkeypa
     monkeypatch.setattr(audio, "describe", lambda _: pytest.fail("decoded replacement"))
     with pytest.raises(ValueError, match="Recording changed"):
         server.transcribe(args, epub_sha256=digest, recording_version=paths["version"])
+
+
+def test_track_uploads_and_local_paths(tmp_path, monkeypatch, epub):
+    import subprocess
+
+    book = tmp_path / "source.epub"
+    book.write_bytes(epub)
+    paths = [tmp_path / "z.mp3", tmp_path / "a.ogg"]
+    for path in paths:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=2",
+                str(path),
+            ],
+            check=True,
+        )
+    local = {"epub": str(book), "tracks": list(map(str, paths))}
+    inputs, _ = server.local_inputs(local)
+    assert inputs["tracks"] == local["tracks"]
+    assert inputs["version"] == [server.file_version(p.stat()) for p in paths]
+    with pytest.raises(server.web.HTTPBadRequest):
+        server.local_inputs(dict(local, m4b=str(paths[0])))
+
+    class Engine:
+        name = "synthetic"
+
+        def __init__(self):
+            self.lines = iter(["The rain had stopped", "and the sky was clear."])
+
+        def __call__(self, pcm):
+            return [
+                (word, i * 180, i * 180 + 160, 0.98)
+                for i, word in enumerate(next(self.lines).split())
+            ]
+
+    monkeypatch.setattr(engines, "select", lambda args: [Engine()])
+
+    async def scenario():
+        service = jobs(tmp_path)
+        async with TestClient(TestServer(service.app())) as client:
+            info = await (await client.get("/healthz")).json()
+            assert "tracks" in info["transfers"]
+            for invalid, name in [(form(epub), "bad.mp3"), (FormData(), "bad.m3u")]:
+                invalid.add_field("tracks", b"bad", filename=name)
+                assert (await client.post("/jobs", data=invalid)).status == 400
+            data = FormData()
+            data.add_field("epub", epub, filename="source.epub")
+            for path in paths:
+                data.add_field("tracks", path.read_bytes(), filename=path.name)
+            response = await client.post("/jobs?wait=1", data=data)
+            assert response.status == 200
+            header, first, second = map(
+                json.loads, (await response.read()).splitlines()
+            )
+            assert (
+                header["audio_sha256"]
+                == audio.describe(audio.Tracks(paths))["audio_sha256"]
+            )
+            assert first["end_ms"] == second["start_ms"]
+            assert second["end_ms"] == header["duration_ms"]
+            assert second["words"][0]["start_ms"] >= first["end_ms"]
+
+    asyncio.run(scenario())

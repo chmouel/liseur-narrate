@@ -19,12 +19,21 @@ from another machine. There is **no authentication or TLS**. Anyone who
 can reach the port can submit jobs, and anyone with a job ID can control
 or download that job. Only use this on a trusted network.
 
-Upload both files and wait for the transcript in one request. The server
+Upload the EPUB and audio and wait for the transcript in one request. The server
 streams uploads to disk, with an 8 GiB combined limit.
 
 ```sh
 curl -fS -F 'm4b=@Book.m4b' -F 'epub=@Book.epub' \
   'http://127.0.0.1:8765/jobs?language=fr&wait=1' -o Book.transcribe
+```
+
+For a split audiobook, repeat the `tracks` field in playback order. The
+server accepts up to 1,000 MP3, OGG or Opus tracks and produces one
+transcript. Check for `tracks` in the `transfers` array from `/healthz`.
+
+```sh
+curl -fS -F 'epub=@Book.epub' -F 'tracks=@01.mp3' -F 'tracks=@02.mp3' \
+  'http://127.0.0.1:8765/jobs?wait=1' -o Book.transcribe
 ```
 
 For long jobs, omit `wait=1` on upload to get the job ID immediately.
@@ -78,6 +87,9 @@ curl -fsS --unix-socket "$socket" \
   -d '{"epub":"/books/Book.epub","m4b":"/books/Book.m4b"}' \
   http://localhost/jobs/local
 ```
+
+For a split audiobook replace the `m4b` field with an ordered array of
+absolute paths such as `"tracks":["/books/01.mp3","/books/02.mp3"]`.
 
 Use `serve --socket PATH` to change the socket location. Anyone with
 access to the socket can submit files the server can read. If the server

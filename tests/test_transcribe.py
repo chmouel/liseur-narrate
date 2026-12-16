@@ -225,3 +225,47 @@ def test_terminal_progress_resumes_from_checkpoint(monkeypatch, capsys):
     assert "\r[" in text and "50.0%" in text and "75.0%" in text
     assert "3.0×" in text and "ETA 00:00:05" in text
     assert text.endswith("\nPaused\n")
+
+
+def test_tracks_decode_and_resume_on_one_timeline(tmp_path):
+    import subprocess
+
+    paths = [tmp_path / "2.mp3", tmp_path / "1.ogg", tmp_path / "3.opus"]
+    for i, path in enumerate(paths):
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency={250 + i * 50}:duration=2.2",
+                str(path),
+            ],
+            check=True,
+        )
+    recording = audio.Tracks(paths)
+    header = audio.describe(recording)
+    assert (
+        header["audio_sha256"]
+        != audio.describe(audio.Tracks(paths[::-1]))["audio_sha256"]
+    )
+    blocks = list(audio.chunks(recording, 0, 10, header["chapters"]))
+    assert len(blocks) == 3
+    assert [a for a, _, _ in blocks] == [0, blocks[0][1], blocks[1][1]]
+    assert blocks[-1][1] == header["duration_ms"]
+    assert blocks[1:] == list(audio.chunks(recording, blocks[0][1], 10, []))
+    for a, end, pcm in blocks:
+        start = a + 750
+        clip = next(audio.chunks(recording, start, 10, []))
+        assert clip[:2] == (start, end)
+        assert clip[2] == pcm[750 * audio.BYTES_PER_MS :]
+
+
+def test_track_timing_rounds_cumulative_duration(monkeypatch):
+    monkeypatch.setattr(audio, "probe", lambda path: {"format": {"duration": "1.00049"}})
+    monkeypatch.setattr(audio, "file_digest", lambda path: bytes(32))
+    info = audio.describe(audio.Tracks(range(1000)))
+    assert info["duration_ms"] == 1000490
+    assert info["chapters"][-1]["end_ms"] == info["duration_ms"]

@@ -22,12 +22,14 @@ from pathlib import Path
 from aiohttp import BodyPartReader, web
 
 from .alignment import EpubArchive, Mismatch
+from .audio import TRACK_FORMATS, Tracks
 from .cli import file_version, transcribe
 from .load import Gate
 from .progress import Progress
 
 log = logging.getLogger(__name__)
 RETENTION = 24 * 3600
+MAX_TRACKS = 1000
 MAX_UPLOAD = 8 * 1024**3
 ACTIVE = {"queued", "running", "pausing"}
 
@@ -101,27 +103,45 @@ def unix_request(request):
 
 
 def local_inputs(data):
-    if not isinstance(data, dict) or not all(
-        isinstance(data.get(k), str) for k in ("epub", "m4b")
-    ):
-        raise web.HTTPBadRequest(text="Expected epub and m4b paths")
-    paths = {}
-    for kind in ("epub", "m4b"):
-        path = Path(data[kind])
-        if not path.is_absolute() or path.suffix.lower() != "." + kind:
-            raise web.HTTPBadRequest(text="Expected absolute EPUB and M4B paths")
+    if not isinstance(data, dict) or not isinstance(data.get("epub"), str):
+        raise web.HTTPBadRequest(text="Expected an EPUB path")
+    tracks = data.get("tracks")
+    if "tracks" in data:
+        if (
+            "m4b" in data
+            or not isinstance(tracks, list)
+            or not 1 <= len(tracks) <= MAX_TRACKS
+            or not all(isinstance(p, str) for p in tracks)
+        ):
+            raise web.HTTPBadRequest(text="Expected an ordered list of track paths")
+        recordings = tracks
+    elif isinstance(data.get("m4b"), str):
+        recordings = [data["m4b"]]
+    else:
+        raise web.HTTPBadRequest(text="Expected an M4B or tracks")
+    epub = Path(data["epub"])
+    versions = []
+    for i, name in enumerate([str(epub), *recordings]):
+        path = Path(name)
+        allowed = {".epub"} if i == 0 else TRACK_FORMATS if tracks else {".m4b"}
+        if not path.is_absolute() or path.suffix.lower() not in allowed:
+            raise web.HTTPBadRequest(text="Invalid local input path or format")
         try:
             if not path.is_file() or path.is_symlink():
                 raise FileNotFoundError
             with path.open("rb") as f:
-                if kind == "epub":
+                if i == 0:
                     digest = hashlib.file_digest(f, "sha256").hexdigest()
                 else:
-                    paths["version"] = file_version(os.fstat(f.fileno()))
+                    versions.append(file_version(os.fstat(f.fileno())))
         except OSError as exc:
             raise web.HTTPUnprocessableEntity(text="Local input unavailable") from exc
-        paths[kind] = str(path)
-    validate_epub(Path(paths["epub"]))
+    validate_epub(epub)
+    paths = {"epub": str(epub)}
+    if tracks:
+        paths.update(tracks=tracks, version=versions)
+    else:
+        paths.update(m4b=recordings[0], version=versions[0])
     return paths, digest
 
 
@@ -175,20 +195,29 @@ def validate_epub(path):
 
 async def upload(request, directory):
     if request.content_type != "multipart/form-data":
-        raise web.HTTPBadRequest(text="Expected multipart fields m4b and epub")
+        raise web.HTTPBadRequest(text="Expected a multipart upload")
     reader = await request.multipart()
     total = 0
     seen = set()
+    count = 0
     digest = hashlib.sha256()
     async for part in reader:
-        if (
-            not isinstance(part, BodyPartReader)
-            or part.name not in ("m4b", "epub")
-            or part.name in seen
-        ):
-            raise web.HTTPBadRequest(text="Expected one m4b and one epub")
+        if not isinstance(part, BodyPartReader):
+            raise web.HTTPBadRequest(text="Expected file parts")
+        if part.name == "tracks" and "m4b" not in seen:
+            ext = Path(part.filename or "").suffix.lower()
+            if ext not in TRACK_FORMATS or count >= MAX_TRACKS:
+                raise web.HTTPBadRequest(text="Invalid track format or count")
+            name = f"track-{count:04d}{ext}"
+            count += 1
+        elif part.name == "epub" and "epub" not in seen:
+            name = "book.epub"
+        elif part.name == "m4b" and "m4b" not in seen and not count:
+            name = "book.m4b"
+        else:
+            raise web.HTTPBadRequest(text="Expected one EPUB and either M4B or tracks")
         seen.add(part.name)
-        with (directory / f"book.{part.name}").open("xb") as f:
+        with (directory / name).open("xb") as f:
             while chunk := await part.read_chunk(256 * 1024):
                 total += len(chunk)
                 if total > MAX_UPLOAD:
@@ -201,7 +230,7 @@ async def upload(request, directory):
             if not f.tell():
                 raise web.HTTPBadRequest(text="Empty upload")
     if len(seen) != 2:
-        raise web.HTTPBadRequest(text="Missing m4b or epub")
+        raise web.HTTPBadRequest(text="Missing recording or EPUB")
     await asyncio.to_thread(validate_epub, directory / "book.epub")
     return digest.hexdigest()
 
@@ -306,8 +335,13 @@ class Jobs:
             args.audio = self.directory(job) / "book.m4b"
             args.epub = self.directory(job) / "book.epub"
             if job.local:
-                args.audio = Path(job.local["m4b"])
                 args.epub = Path(job.local["epub"])
+                if "tracks" in job.local:
+                    args.audio = Tracks([Path(p) for p in job.local["tracks"]])
+                else:
+                    args.audio = Path(job.local["m4b"])
+            elif not args.audio.exists():
+                args.audio = Tracks(sorted(self.directory(job).glob("track-*")))
             args.output = self.directory(job) / "book.transcribe"
             args.language = job.language
             self.progress = JobProgress(job, args.mode, self.notify)
@@ -487,7 +521,8 @@ class Jobs:
                 "service": "liseur-transcribe",
                 "api_version": 1,
                 "instance_id": self.instance,
-                "transfers": ["upload", "local"] if unix_request(request) else ["upload"],
+                "transfers": ["upload", "tracks"]
+                + (["local"] if unix_request(request) else []),
                 "status": "ok" if ready else "unavailable",
                 "busy": self.progress is not None,
                 "queued": len(self.queue),

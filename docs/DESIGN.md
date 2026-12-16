@@ -46,6 +46,12 @@ fractions of tokens matched on each side (`matched_text`, `matched_speech`)
 and the fraction of book tokens within accepted passages (`passage_coverage`).
 These measure coverage, not timing accuracy.
 
+For a recording submitted as tracks, each track is a chapter. Its start
+is the sum of the preceding durations in milliseconds. Decoding trims or
+pads encoder delay at each boundary so it cannot accumulate. The audio
+digest is SHA-256 over the ordered concatenation of the raw 32-byte
+SHA-256 digests of the individual tracks.
+
 Each following line describes a decoded chunk, including silence.
 
 ```json

@@ -3,7 +3,7 @@ info:
   title: Liseur Transcribe
   version: 1.0.0
   description: |
-    Align an M4B recording with its EPUB on a trusted network. No authentication.
+    Align an audiobook with its EPUB on a trusted network. No authentication.
     Save the returned job ID. Anyone with the ID can access the job.
 servers:
   - url: /
@@ -29,7 +29,7 @@ paths:
   /jobs:
     post:
       operationId: createJob
-      summary: Upload both files and queue an alignment
+      summary: Upload an EPUB and its recording for alignment
       parameters:
         - name: language
           in: query
@@ -43,8 +43,17 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [m4b, epub]
+              required: [epub]
+              oneOf:
+                - required: [m4b]
+                - required: [tracks]
               properties:
+                tracks:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  description: Repeat the tracks field in playback order with .mp3, .ogg or .opus filenames.
+                  items: { type: string, format: binary }
                 m4b: { type: string, format: binary }
                 epub: { type: string, format: binary }
       responses:
@@ -65,8 +74,17 @@ paths:
           application/json:
             schema:
               type: object
-              required: [epub, m4b]
+              required: [epub]
+              oneOf:
+                - required: [m4b]
+                - required: [tracks]
               properties:
+                tracks:
+                  type: array
+                  minItems: 1
+                  maxItems: 1000
+                  description: Absolute MP3, OGG or Opus paths in playback order.
+                  items: { type: string }
                 epub: { type: string, description: Absolute EPUB path }
                 m4b: { type: string, description: Absolute M4B path }
       responses:
@@ -163,7 +181,7 @@ components:
               service: { type: string, const: liseur-transcribe }
               api_version: { type: integer, const: 1 }
               instance_id: { type: string }
-              transfers: { type: array, items: { type: string, enum: [upload, local] } }
+              transfers: { type: array, items: { type: string, enum: [upload, local, tracks] } }
               status: { type: string, enum: [ok, unavailable] }
               busy: { type: boolean }
               queued: { type: integer, minimum: 0 }
