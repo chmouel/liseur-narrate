@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -91,6 +92,7 @@ type FileVersion struct {
 // RunPipeline executes the full CTC forced alignment pipeline with checkpointing,
 // early mismatch detection, pause/cancellation support, and .transcribe v1 publishing.
 func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, int64, error) {
+	jobStarted := time.Now()
 	if cfg.ChunkSeconds < 10 || cfg.ChunkSeconds > 300 {
 		cfg.ChunkSeconds = 30
 	}
@@ -99,6 +101,7 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 	}
 
 	reportStage := func(stage string, dur int64) {
+		slog.Debug("job stage", "stage", stage, "duration_ms", dur)
 		if cfg.Progress != nil {
 			cfg.Progress.OnStage(stage, dur)
 		}
@@ -195,10 +198,12 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 				}
 			}
 
+			chunkStarted := time.Now()
 			em, err := engine.EmitPCM16(ch.PCM, ch.StartMS, ch.EndMS)
 			if err != nil {
 				return fmt.Errorf("emit chunk [%d,%d): %w", ch.StartMS, ch.EndMS, err)
 			}
+			chunkElapsed := time.Since(chunkStarted)
 
 			idx := len(manifest.Chunks)
 			fileName := ChunkFilename(idx)
@@ -223,10 +228,29 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 
 			elapsed := time.Since(runStarted).Seconds()
 			var speed *float64
+			var speedVal float64
 			if elapsed > 0.05 && ch.EndMS > startMS {
 				s := float64(ch.EndMS-startMS) / 1000.0 / elapsed
 				speed = &s
+				speedVal = s
 			}
+			pct := 0.0
+			if meta.DurationMS > 0 {
+				pct = float64(ch.EndMS) * 100.0 / float64(meta.DurationMS)
+				if pct > 100 {
+					pct = 100
+				}
+			}
+			slog.Debug("chunk progress",
+				"chunk", idx,
+				"progress_pct", fmt.Sprintf("%.1f%%", pct),
+				"saved_ms", ch.EndMS,
+				"duration_ms", meta.DurationMS,
+				"chunk_time", chunkElapsed.Round(time.Millisecond),
+				"elapsed", time.Since(jobStarted).Round(time.Millisecond),
+				"speed_x", fmt.Sprintf("%.1f", speedVal),
+				"words", len(greedyWords),
+			)
 			reportProgress(ch.EndMS, meta.DurationMS, speed)
 			return nil
 		})
@@ -289,6 +313,21 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 	if err := transcript.Publish(hdr, chunkLines, res.Passages, cfg.OutputPath); err != nil {
 		return nil, meta.DurationMS, fmt.Errorf("publish transcript: %w", err)
 	}
+	totalElapsed := time.Since(jobStarted)
+	totalSpeed := 0.0
+	if totalElapsed > 0 {
+		totalSpeed = float64(meta.DurationMS) / 1000.0 / totalElapsed.Seconds()
+	}
+	slog.Debug("alignment complete",
+		"progress_pct", "100.0%",
+		"duration_ms", meta.DurationMS,
+		"elapsed", totalElapsed.Round(time.Millisecond),
+		"speed_x", fmt.Sprintf("%.1f", totalSpeed),
+		"passages", res.Summary.Passages,
+		"passage_coverage", fmt.Sprintf("%.1f%%", res.Summary.PassageCoverage*100),
+		"matched_text", fmt.Sprintf("%.1f%%", res.Summary.MatchedText*100),
+		"matched_speech", fmt.Sprintf("%.1f%%", res.Summary.MatchedSpeech*100),
+	)
 
 	// Clean up intermediate emission chunks after publishing the final transcript.
 	_ = os.RemoveAll(cfg.EmissionsDir)

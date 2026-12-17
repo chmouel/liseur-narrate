@@ -35,6 +35,7 @@ Flags:
 - `--retention` (default `24h`): Retention duration for finished, paused, failed, and mismatched jobs
 - `--language` (optional): Default fallback language code (e.g. `fr`, `en`, `it`, `es`)
 - `--allow-download` (default `true`, env `LISEUR_ALLOW_DOWNLOAD=0` disables): Download missing language models on demand
+- `-v`, `--verbose`: Log stage transitions, per-chunk progress/speed, and alignment summary to stderr
 
 ## HTTP API (v1)
 
