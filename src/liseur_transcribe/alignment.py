@@ -280,6 +280,34 @@ def matches(index, book, speech):
     return mapped, sorted(i for i, _ in chain)
 
 
+def aligned_words(quote, start, first, mapped, stamps):
+    """Emit only complete printed words matched to one unambiguous speech stamp."""
+    result = []
+    index = first
+    offset = start
+    for part in quote.split(" "):
+        end = offset + len(part.encode("utf-16-le")) // 2
+        keys = tokens(part)
+        limit = index + len(keys)
+        if keys and index in mapped:
+            j = mapped[index]
+            stamp = stamps[j]
+            if (
+                not stamp.get("estimated_end")
+                and tokens(stamp["text"]) == keys
+                and all(
+                    mapped.get(i) == j + i - index and stamps[mapped[i]] is stamp
+                    for i in range(index, limit)
+                )
+                and (not result or result[-1][3] <= stamp["start_ms"])
+                and stamp["end_ms"] > stamp["start_ms"]
+            ):
+                result.append([offset, end, stamp["start_ms"], stamp["end_ms"]])
+        index = limit
+        offset = end + 1
+    return result
+
+
 class Book:
     def __init__(self, path):
         with path.open("rb") as f:
@@ -347,6 +375,7 @@ class Book:
                     "start_ms": t0,
                     "end_ms": t1,
                     "match": round(score, 4),
+                    "words": aligned_words(quote, start, a, mapped, stamps),
                 }
             )
             covered += b - a

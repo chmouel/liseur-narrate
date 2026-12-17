@@ -34,6 +34,16 @@ def test_unicode_offsets_and_trailer(tmp_path, monkeypatch):
     assert cues[1]["start_offset"] == len(first) + 2
     assert cues[1]["end_ms"] == 3450
     assert summary["passage_coverage"] == 1
+    assert cues[0]["words"][:2] == [[3, 5, 0, 200], [6, 12, 250, 450]]
+    assert cues[1]["words"][0][0] == cues[1]["start_offset"]
+
+
+def test_word_spans_skip_partial_or_estimated_matches():
+    speech = words("don't stop now")
+    speech[1]["estimated_end"] = True
+    assert alignment.aligned_words(
+        "don't stop now", 10, 0, {0: 0, 2: 2, 3: 3}, [speech[0], *speech]
+    ) == [[21, 24, 500, 700]]
 
 
 def test_spine_text_skips_notes():

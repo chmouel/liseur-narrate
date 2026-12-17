@@ -66,6 +66,12 @@ Chapter text uses NFC, collapses whitespace within blocks and separates
 blocks with a newline. Hidden elements and explicit EPUB notes are skipped.
 The output contains book text and should be kept private.
 
+A passage may include a nested `words` array. Each entry is
+`[start_offset, end_offset, start_ms, end_ms]` on the same chapter and
+recording axes. Only complete printed words matched to a single speech
+stamp are emitted. Gaps carry no word highlight. Chunk-level words remain
+the raw recognition output.
+
 All time intervals are absolute milliseconds, start inclusive and end exclusive.
 The final decoded time can differ slightly from the container duration.
 Words are whitespace-delimited with attached punctuation. Timing is estimated.
