@@ -61,7 +61,7 @@ func makeSyntheticEmissions(vocab *ctc.Vocab, text string, leadBlanks, framesPer
 }
 
 func TestViterbiRepeatedCharsAndBlanks(t *testing.T) {
-	vocab := ctc.DefaultMMSVocab()
+	vocab := ctc.DefaultEnglishVocab()
 	// "bookkeeper" has repeated o, k, e!
 	word := "bookkeeper"
 	em := makeSyntheticEmissions(vocab, word, 3, 2, 3, 0)
@@ -93,7 +93,7 @@ func TestViterbiRepeatedCharsAndBlanks(t *testing.T) {
 }
 
 func TestViterbiImpossibleAlignment(t *testing.T) {
-	vocab := ctc.DefaultMMSVocab()
+	vocab := ctc.DefaultEnglishVocab()
 	// "aaa" requires at least 5 frames (a, blank, a, blank, a); give it only 4 frames.
 	em := makeSyntheticEmissions(vocab, "ab", 0, 2, 0, 0) // 4 frames
 	aID, _ := vocab.CharID('a')
@@ -104,7 +104,7 @@ func TestViterbiImpossibleAlignment(t *testing.T) {
 }
 
 func TestAlignBookWithIntroAndOutroAndFrenchAccents(t *testing.T) {
-	vocab := ctc.DefaultMMSVocab()
+	vocab := ctc.DefaultFrenchVocab()
 	first := "🌱 Le soleil éclairait déjà les collines."
 	last := "Le ciel était bleu quand nous sommes partis."
 	book, err := epub.BuildBook("abc123", "fr", []epub.Chapter{
@@ -112,6 +112,9 @@ func TestAlignBookWithIntroAndOutroAndFrenchAccents(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("BuildBook: %v", err)
+	}
+	if err := book.NormalizeWith(vocab.NormalizeWord); err != nil {
+		t.Fatalf("NormalizeWith: %v", err)
 	}
 
 	// Simulate publisher intro + book text + narrator outro!
@@ -140,7 +143,7 @@ func TestAlignBookWithIntroAndOutroAndFrenchAccents(t *testing.T) {
 }
 
 func TestAlignBookRejectsMismatch(t *testing.T) {
-	vocab := ctc.DefaultMMSVocab()
+	vocab := ctc.DefaultEnglishVocab()
 	book, err := epub.BuildBook("abc123", "en", []epub.Chapter{
 		{Href: "ch1.xhtml", Text: "The rain had stopped and the sky was clear above the hills."},
 	})

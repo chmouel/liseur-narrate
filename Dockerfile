@@ -77,7 +77,7 @@ ENV HOME=/data \
     XDG_CACHE_HOME=/data/cache \
     XDG_DATA_HOME=/data \
     LISEUR_ORT_LIB=/usr/local/lib/libonnxruntime.so \
-    LISEUR_SETUP_MODEL=1
+    LISEUR_ALLOW_DOWNLOAD=1
 
 VOLUME ["/data"]
 

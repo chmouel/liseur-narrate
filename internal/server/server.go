@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chmouel/liseur-transcribe/internal/ctc"
 	"github.com/chmouel/liseur-transcribe/internal/epub"
 	"github.com/chmouel/liseur-transcribe/internal/jobs"
 )
@@ -563,16 +564,18 @@ func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, 
 
 func (s *Server) parseLanguage(r *http.Request) (*string, error) {
 	if !r.URL.Query().Has("language") {
-		return s.mgr.DefaultLanguage(), nil
-	}
-	lang := r.URL.Query().Get("language")
-	if lang == "" {
+		// Leave nil so the pipeline applies precedence: request -> EPUB metadata -> server default.
 		return nil, nil
 	}
-	if !jobs.ValidateLanguage(lang) {
+	raw := strings.TrimSpace(r.URL.Query().Get("language"))
+	if raw == "" {
+		return nil, nil
+	}
+	norm := ctc.NormalizeLanguage(raw)
+	if !jobs.ValidateLanguage(norm) {
 		return nil, errors.New("Invalid language code")
 	}
-	return &lang, nil
+	return &norm, nil
 }
 
 func writeJobResponse(w http.ResponseWriter, status int, snap jobs.Snapshot) {

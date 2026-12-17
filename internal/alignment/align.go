@@ -108,13 +108,19 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 			continue
 		}
 		charCount := reg.EndChar - reg.StartChar
-		tokens := make([]int, 0, charCount)
-		charMap := make([]int, 0, charCount) // maps token pos -> book.NormChars index
+		tokens := make([]int, 0, charCount+charCount/4)
+		charMap := make([]int, 0, charCount+charCount/4) // maps token pos -> book.NormChars index (-1 for space)
+		prevWordIdx := -1
 		for ci := reg.StartChar; ci < reg.EndChar; ci++ {
-			r := book.NormChars[ci].Rune
-			if id, ok := vocab.CharID(r); ok {
+			nc := book.NormChars[ci]
+			if vocab.SpaceID >= 0 && prevWordIdx != -1 && nc.WordIdx != prevWordIdx {
+				tokens = append(tokens, vocab.SpaceID)
+				charMap = append(charMap, -1)
+			}
+			if id, ok := vocab.CharID(nc.Rune); ok {
 				tokens = append(tokens, id)
 				charMap = append(charMap, ci)
+				prevWordIdx = nc.WordIdx
 			}
 		}
 		if len(tokens) == 0 {
@@ -122,6 +128,18 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 		}
 
 		spans, _, err := ViterbiAlign(regEm, tokens, vocab.BlankID)
+		if err != nil && vocab.SpaceID >= 0 {
+			// Fallback without inserted spaces if the region's frame count is tight.
+			tokens = tokens[:0]
+			charMap = charMap[:0]
+			for ci := reg.StartChar; ci < reg.EndChar; ci++ {
+				if id, ok := vocab.CharID(book.NormChars[ci].Rune); ok {
+					tokens = append(tokens, id)
+					charMap = append(charMap, ci)
+				}
+			}
+			spans, _, err = ViterbiAlign(regEm, tokens, vocab.BlankID)
+		}
 		if err != nil {
 			// Region couldn't align cleanly (e.g. skipped text or too few frames): leave unmapped.
 			continue
@@ -136,6 +154,9 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 		}
 		byWord := make(map[int]*accum)
 		for ti, sp := range spans {
+			if charMap[ti] < 0 {
+				continue
+			}
 			wIdx := book.NormChars[charMap[ti]].WordIdx
 			a, ok := byWord[wIdx]
 			if !ok {
@@ -383,28 +404,32 @@ func hasExcessiveGap(words [][4]int64, maxGapMS int64) bool {
 	return false
 }
 
-func greedyCharsInWindow(greedy []GreedyPoint, startMS, endMS int64) string {
+func greedyCharsInWindow(greedy []GreedyPoint, startMS, endMS int64) []rune {
 	i := sort.Search(len(greedy), func(k int) bool {
 		return greedy[k].TimeMS >= startMS
 	})
-	var buf []byte
+	var buf []rune
 	for k := i; k < len(greedy) && greedy[k].TimeMS <= endMS; k++ {
-		buf = append(buf, byte(greedy[k].Rune))
+		buf = append(buf, greedy[k].Rune)
 	}
-	return string(buf)
+	return buf
 }
 
-func passageNormText(book *epub.Book, p epub.Passage) string {
+func passageNormText(book *epub.Book, p epub.Passage) []rune {
 	if p.FirstWord >= p.LastWord {
-		return ""
+		return nil
 	}
 	c0 := book.Words[p.FirstWord].FirstChar
 	c1 := book.Words[p.LastWord-1].LastChar
-	return book.NormText[c0:c1]
+	out := make([]rune, c1-c0)
+	for i := c0; i < c1; i++ {
+		out[i-c0] = book.NormChars[i].Rune
+	}
+	return out
 }
 
-// charSimilarity computes normalized LCS similarity in [0, 1] between two short character strings.
-func charSimilarity(a, b string) float64 {
+// charSimilarity computes normalized rune-level LCS similarity in [0, 1].
+func charSimilarity(a, b []rune) float64 {
 	if len(a) == 0 || len(b) == 0 {
 		return 0
 	}

@@ -3,100 +3,81 @@
 ## Architecture
 
 `liseur-transcribe` v2 is a native Go HTTP server (`net/http`) executing a
-single CTC forced alignment pipeline via ONNX Runtime (`yalue/onnxruntime_go`)
-and FFmpeg/ffprobe:
+single CTC forced alignment pipeline powered by Storyteller's QuartzNet 15×5
+FP32 ONNX exports via ONNX Runtime (`github.com/yalue/onnxruntime_go`) and
+FFmpeg/ffprobe:
 
 ```
 EPUB extraction (HTML5 + NFC + UTF-16 offsets)
-  → Model text normalisation (NFKD, ligatures, lowercase [a-z'])
+  → Language resolution (request > EPUB metadata > server default)
+  → On-demand QuartzNet model preparation & single-session reuse
+  → Vocabulary-aware text normalisation (preserving native accented tokens)
   → Incremental FFmpeg PCM decoding (16 kHz mono s16le)
-  → ONNX Runtime CTC acoustic emissions (saved in bounded on-disk chunks)
-  → Greedy CTC decoding + unique n-gram anchor discovery + piecewise RANSAC
-  → Bounded-region CTC Viterbi forced alignment (~2,000 norm chars/region)
+  → Pre-emphasis (0.97) + 256-sample reflection padding on each side
+  → ONNX Runtime QuartzNet 15×5 emissions (bounded on-disk chunks)
+  → Greedy CTC decoding + unique n-gram anchors + LIS + piecewise RANSAC
+  → Bounded-region CTC Viterbi forced alignment (~2,000 chars/region)
   → Word & passage timestamp assembly (canonical EPUB quotes, UTF-16 offsets)
   → Independent quality & mismatch validation
   → Atomic .transcribe v1 JSON Lines output
 ```
 
-## Production CTC Model Specification
+## Verified QuartzNet 15×5 ONNX Contract
 
-| Field | Value |
-| --- | --- |
-| Source | `onnx-community/mms-300m-1130-forced-aligner-ONNX` (`main`, `onnx/model.onnx`) |
-| Upstream | Meta MMS forced aligner (`MahmoudAshraf/mms-300m-1130-forced-aligner`) |
-| Licence | CC-BY-NC-4.0 |
-| Precision | float32 (1.26 GB) |
-| SHA-256 (`model.onnx`) | `429e5d05c62acc8a9264db874a1b131e359fc626e40c253ac7b1fe52b11149b4` |
-| Input sample rate | 16,000 Hz mono PCM |
-| Preprocessing | Scale int16 to `[-1, 1]`, then zero-mean unit-variance normalisation `(x - mean) / sqrt(var + 1e-7)` |
-| Input tensor | `input_values`, `float32`, shape `[1, num_samples]` (min 400 samples) |
-| Output tensor | `logits`, `float32`, shape `[1, num_frames, 31]` (log-softmax applied in Go) |
-| Frame geometry | Conv stride `5×2×2×2×2×2×2 = 320` samples = **20.00 ms/frame** |
-| Blank token ID | `0` (`<blank>`) |
-| Vocabulary | 31 tokens: `<blank>=0`, `<pad>=1`, `</s>=2`, `<unk>=3`, `a-z`, `'` |
+All Storyteller QuartzNet 15×5 FP32 ONNX exports share the same ONNX graph
+interface (`onnx/model.onnx`, `onnx/vocab.txt`, `onnx/config.json`):
 
-## Alignment Pipeline
+- **Input**: `signal`, `float32`, shape `[1, 1, N + 512]`
+- **Preprocessing**: scale `s16le` PCM to `[-1, 1]`, pre-emphasis `y[t] = x[t] - 0.97*x[t-1]`, 256 samples of reflection padding on both sides (safe for short inputs `N <= 256`).
+- **Output**: `logprobs`, `float32`, shape `[1, T, classes]` (already log-probabilities; no extra log-softmax applied).
+- **Sample rate / frame stride**: `16,000 Hz`, `320` samples/frame = **20.00 ms/frame**.
+- **Word separator**: `▁` (ID `0`).
+- **Vocabulary & blank ID**: loaded dynamically per language from `config.json` and `vocab.txt`.
 
-### 1. EPUB extraction & dual representation (`internal/epub`)
+### Primary verified language packs
 
-- Follows OPF spine order, skipping non-linear entries and non-HTML resources.
-- Extracts canonical chapter text using `golang.org/x/net/html` + NFC
-  normalisation, skipping `<head>`, `<script>`, `<style>`, `<template>`,
-  `hidden`, `aria-hidden="true"`, and `epub:type` notes (`footnote`,
-  `endnote`, `noteref`) — matching `liseur-sync`'s `alignmentText` verbatim.
-- Splits canonical text into passages and printed words with exact **UTF-16
-  code unit offsets**.
-- Maintains a parallel model-normalised character stream (`NormChars`) with a
-  reversible character-to-word-to-passage mapping. Displayed quotes are always
-  extracted from the canonical EPUB text.
+| Language | Repo | Revision | Licence | Classes | Blank ID | `onnx/model.onnx` SHA-256 |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| French (`fr`) | `storyteller-platform/quartznet15x5-fr` | `c4aec6053ee4` | CC-BY-4.0 | 43 | 42 | `8628368023b3962a5082e5a372b9303af64727a4ee30f54d9318fed74ed6908a` |
+| English (`en`) | `storyteller-platform/quartznet15x5-en` | `8eaf2c0a8311` | CC-BY-4.0 | 29 | 28 | `3a4cf199c53475ae752694bb65989c05755bf6920d8ac8aaf51581a1021bdf2c` |
+| Italian (`it`) | `storyteller-platform/quartznet15x5-it` | `08a6d2548c45` | CC-BY-4.0 | 39 | 38 | `5c2e0d9da3883ccf9ab8c7ac028172d2e5417911e5c459792acab64c8b8a61dd` |
+| Spanish (`es`) | `storyteller-platform/quartznet15x5-es` | `00c26922d272` | CC-BY-4.0 | 36 | 35 | `cfdb0656e4d575e70f0b87f3f7576f981532b8ef7eaf5b32a1ff89fff3882b7e` |
 
-### 2. Incremental audio decoding & emissions (`internal/audio`, `internal/ctc`)
+Additional Storyteller QuartzNet 15×5 packs (`ar`, `ca`, `de`, `fo`, `hy`, `is`, `ja`, `kk`, `mt`, `pl`, `pt`, `ru`, `zh`) follow the identical `onnx/{model.onnx,vocab.txt,config.json}` layout and are registered with verified SHA-256 checksums in `internal/ctc/models.go` (note: `ja` is Apache-2.0; `mt` is CC-BY-NC-SA-4.0; `ja`/`zh` are ~95 MB due to larger character sets; all others are ~76 MB CC-BY-4.0).
 
-- Supports single `.m4b` files and ordered `.mp3`/`.ogg`/`.opus` tracks (up to
-  1,000).
-- Decodes incrementally via FFmpeg to 16 kHz mono `s16le` PCM in bounded
-  chunks (default 30s), trimming/padding per track so encoder delay never
-  accumulates across tracks.
-- Multi-track `audio_sha256` is the SHA-256 of the ordered concatenation of
-  the raw 32-byte SHA-256 digests of each track.
-- Each emission chunk is written atomically to `<job-dir>/emissions/chunk-NNNNNN.ltem`
-  with a validated `manifest.json` checkpoint keyed by model ID, model SHA-256,
-  EPUB SHA-256, audio SHA-256, sample rate, stride, chunk size, and algorithm
-  version.
+## Language selection & session management
 
-### 3. Coarse localisation, anchors & Viterbi (`internal/alignment`)
+Language selection follows strict precedence:
+1. Explicit language supplied in the job request (`?language=...`).
+2. EPUB `<dc:language>` metadata.
+3. Configured server default (`--language`).
 
-- Lightweight greedy CTC decoding runs directly on the saved emissions (no
-  second ASR engine).
-- Globally unique character n-grams (5/6/8-grams depending on book length) are
-  matched between greedy output and `Book.NormText`.
-- Longest Increasing Subsequence (LIS) enforces monotonic reading order, and
-  deterministic piecewise RANSAC rejects outliers while tolerating tempo
-  changes, intros/outros, and skipped passages.
-- Reliable anchors partition the book into bounded alignment regions (~2,000
-  normalised characters).
-- Native Go CTC Viterbi aligns each region in log-space with interleaved
-  blank/label states, stay/advance/skip-blank transitions (prohibiting skip
-  across repeated characters), rolling score buffers, and compact 1-byte
-  backtracking (automatically switching to banded DP if a region is large).
+Regional tags (e.g. `fr-FR`, `fr-CA`, `en-GB`, `es-ES`) and 3-letter ISO 639-2
+codes (`fra`, `eng`, `ita`, `spa`) are normalised to 2-letter codes.
 
-### 4. Quality & mismatch detection
+`ctc.ModelManager` keeps at most one ONNX session loaded at a time, reusing it
+across inference chunks and consecutive jobs of the same language. Missing
+models are downloaded atomically with SHA-256 verification during the job's
+`preparing` stage.
 
-- Recordings ≥ 10 minutes run an early 3-sample interior check (50%, 20%, 80%)
-  before full emission generation.
-- Every candidate passage is independently checked against greedy decoding
-  LCS similarity (`>= 0.35`) and combined word/greedy match (`>= 0.55`).
-  Unmatched regions are left as gaps rather than fabricated.
-- Books with `< 35%` text or speech coverage are rejected as `mismatch`
-  (HTTP 422, `error_code: "book_mismatch"`).
+## Alignment pipeline & quality validation
 
-## File format v1 (`internal/transcript`)
-
-Preserves `.transcribe` v1 JSON Lines compatibility with
-`liseur-sync/internal/audiomap/transcript.go`:
-- Line 1: header (`format: "liseur-transcribe"`, `version: 1`, `epub_sha256`,
-  `audio_sha256`, `duration_ms`, `chapters`, `language`, `engines`,
-  `chunk_seconds`, `alignment`).
-- Subsequent lines: contiguous chunk records (`start_ms`, `end_ms`, `engine`,
-  `words` from greedy CTC decoding, `passages` starting in `[start_ms, end_ms)`
-  with nested `[start_offset, end_offset, start_ms, end_ms]` word timings).
+- **EPUB extraction (`internal/epub`)**: HTML5 + NFC canonical text matching
+  `liseur-sync`'s `alignmentText` verbatim, with UTF-16 passage/word offsets
+  and vocabulary-aware normalisation (`Vocab.NormalizeWord`) that preserves
+  native accented characters (`é`, `ç`, `à`, `ñ`, etc.) when present in the
+  language model's vocabulary.
+- **Audio decoding & checkpointing (`internal/audio`, `internal/jobs`)**:
+  Incremental 16 kHz mono FFmpeg decoding (M4B or ordered MP3/OGG/Opus tracks).
+  Emission chunks are written atomically to `<job-dir>/emissions/chunk-NNNNNN.ltem`
+  with a validated `manifest.json` keyed by model ID, model SHA-256, EPUB/audio
+  hashes, sample rate, stride, chunk size, and algorithm version.
+- **Coarse localisation & Viterbi (`internal/alignment`)**: Rune-safe unique
+  n-gram anchor discovery, LIS + piecewise RANSAC outlier rejection, ~2,000-char
+  bounded regions, and native Go CTC Viterbi forced alignment (inserting
+  QuartzNet's `▁` space token between words for sharp word boundaries, with
+  character-only fallback if a region is frame-tight).
+- **Quality & mismatch detection**: 3-sample interior check (50%, 20%, 80%) for
+  recordings ≥ 10 min; per-passage independent greedy-decoding LCS similarity
+  (`>= 0.35`) and combined match (`>= 0.55`); books below 35% text or speech
+  coverage are rejected as `mismatch` (HTTP 422, `book_mismatch`).

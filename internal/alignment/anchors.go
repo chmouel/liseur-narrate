@@ -39,14 +39,15 @@ type NGramIndex struct {
 	Table map[string]int // ngram -> char offset, or -1 if non-unique
 }
 
-// BuildNGramIndex builds a unique character n-gram index for the normalized book text.
+// BuildNGramIndex builds a unique character n-gram index over rune positions of normText.
 func BuildNGramIndex(normText string, n int) *NGramIndex {
+	runes := []rune(normText)
 	if n <= 0 {
-		n = chooseNGramSize(len(normText))
+		n = chooseNGramSize(len(runes))
 	}
-	table := make(map[string]int, max(0, len(normText)-n+1))
-	for i := 0; i+n <= len(normText); i++ {
-		key := normText[i : i+n]
+	table := make(map[string]int, max(0, len(runes)-n+1))
+	for i := 0; i+n <= len(runes); i++ {
+		key := string(runes[i : i+n])
 		if _, exists := table[key]; exists {
 			table[key] = -1
 		} else {
@@ -78,12 +79,13 @@ func (idx *NGramIndex) Lookup(key string) (int, bool) {
 
 // CountUniqueHits counts distinct unique book n-gram positions matched by greedyText.
 func (idx *NGramIndex) CountUniqueHits(greedyText string) int {
-	if len(greedyText) < idx.N {
+	runes := []rune(greedyText)
+	if len(runes) < idx.N {
 		return 0
 	}
 	seen := make(map[int]struct{})
-	for i := 0; i+idx.N <= len(greedyText); i++ {
-		if pos, ok := idx.Lookup(greedyText[i : i+idx.N]); ok {
+	for i := 0; i+idx.N <= len(runes); i++ {
+		if pos, ok := idx.Lookup(string(runes[i : i+idx.N])); ok {
 			seen[pos] = struct{}{}
 		}
 	}
@@ -115,15 +117,14 @@ func FindAnchors(idx *NGramIndex, greedy []GreedyPoint) []Anchor {
 	if len(greedy) < idx.N || idx == nil {
 		return nil
 	}
-	greedyStr := make([]byte, len(greedy))
+	runes := make([]rune, len(greedy))
 	for i, p := range greedy {
-		greedyStr[i] = byte(p.Rune)
+		runes[i] = p.Rune
 	}
-	s := string(greedyStr)
 
 	var raw []Anchor
-	for i := 0; i+idx.N <= len(s); i++ {
-		if bookPos, ok := idx.Lookup(s[i : i+idx.N]); ok {
+	for i := 0; i+idx.N <= len(runes); i++ {
+		if bookPos, ok := idx.Lookup(string(runes[i : i+idx.N])); ok {
 			raw = append(raw, Anchor{
 				TimeMS:    greedy[i].TimeMS,
 				BookChar:  bookPos,

@@ -2,12 +2,15 @@
 set -euo pipefail
 
 CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/liseur-transcribe"
-MODEL_DIR="${LISEUR_MODEL_DIR:-$CACHE_ROOT/models/mms-fa}"
 ORT_DIR="${LISEUR_ORT_DIR:-$CACHE_ROOT/ort}"
-
 ORT_VERSION="${ORT_VERSION:-1.32.0}"
-HF_BASE="https://huggingface.co/onnx-community/mms-300m-1130-forced-aligner-ONNX/resolve/main"
-MODEL_SHA256="429e5d05c62acc8a9264db874a1b131e359fc626e40c253ac7b1fe52b11149b4"
+
+declare -A MODEL_SHA256=(
+    [fr]="8628368023b3962a5082e5a372b9303af64727a4ee30f54d9318fed74ed6908a"
+    [en]="3a4cf199c53475ae752694bb65989c05755bf6920d8ac8aaf51581a1021bdf2c"
+    [it]="5c2e0d9da3883ccf9ab8c7ac028172d2e5417911e5c459792acab64c8b8a61dd"
+    [es]="cfdb0656e4d575e70f0b87f3f7576f981532b8ef7eaf5b32a1ff89fff3882b7e"
+)
 
 install_ort() {
     local arch ort_arch url tmp
@@ -36,32 +39,56 @@ install_ort() {
 }
 
 install_model() {
-    mkdir -p "$MODEL_DIR"
-    for f in vocab.json config.json preprocessor_config.json; do
-        if [ ! -f "$MODEL_DIR/$f" ]; then
-            echo "Downloading $f..."
-            curl -fsSL "$HF_BASE/$f" -o "$MODEL_DIR/$f.tmp"
-            mv "$MODEL_DIR/$f.tmp" "$MODEL_DIR/$f"
+    local lang="$1"
+    local sha="${MODEL_SHA256[$lang]:-}"
+    if [ -z "$sha" ]; then
+        echo "Unknown pre-seed language '$lang' (use: fr, en, it, es; other packs download on demand)" >&2
+        exit 1
+    fi
+    local model_dir="$CACHE_ROOT/models/quartznet15x5-$lang"
+    local base="https://huggingface.co/storyteller-platform/quartznet15x5-$lang/resolve/main/onnx"
+    mkdir -p "$model_dir"
+    for f in vocab.txt config.json; do
+        if [ ! -f "$model_dir/$f" ]; then
+            echo "Downloading $lang $f..."
+            curl -fsSL "$base/$f" -o "$model_dir/$f.tmp"
+            mv "$model_dir/$f.tmp" "$model_dir/$f"
         fi
     done
-    if [ -f "$MODEL_DIR/model.onnx" ]; then
-        echo "Verifying existing model.onnx..."
-        echo "$MODEL_SHA256  $MODEL_DIR/model.onnx" | sha256sum --check
+    if [ -f "$model_dir/model.onnx" ]; then
+        echo "Verifying existing quartznet15x5-$lang/model.onnx..."
+        echo "$sha  $model_dir/model.onnx" | sha256sum --check
         return 0
     fi
-    echo "Downloading MMS forced-aligner FP32 ONNX model (~1.26 GB)..."
-    curl -fsSL "$HF_BASE/onnx/model.onnx" -o "$MODEL_DIR/model.onnx.tmp"
-    echo "$MODEL_SHA256  $MODEL_DIR/model.onnx.tmp" | sha256sum --check
-    mv "$MODEL_DIR/model.onnx.tmp" "$MODEL_DIR/model.onnx"
-    echo "Installed model into $MODEL_DIR"
+    echo "Downloading quartznet15x5-$lang FP32 ONNX model (~76 MB)..."
+    curl -fsSL "$base/model.onnx" -o "$model_dir/model.onnx.tmp"
+    echo "$sha  $model_dir/model.onnx.tmp" | sha256sum --check
+    mv "$model_dir/model.onnx.tmp" "$model_dir/model.onnx"
+    echo "Installed quartznet15x5-$lang into $model_dir"
 }
 
 case "${1:-all}" in
-    ort)   install_ort ;;
-    model) install_model ;;
-    all)   install_ort; install_model ;;
+    ort)
+        install_ort
+        ;;
+    model)
+        shift || true
+        if [ "$#" -eq 0 ]; then
+            install_model fr
+            install_model en
+        else
+            for l in "$@"; do
+                install_model "$l"
+            done
+        fi
+        ;;
+    all)
+        install_ort
+        install_model fr
+        install_model en
+        ;;
     *)
-        echo "Usage: $0 [all|model|ort]" >&2
+        echo "Usage: $0 [all|ort|model [fr en it es ...]]" >&2
         exit 1
         ;;
 esac

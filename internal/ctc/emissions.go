@@ -71,7 +71,7 @@ func LogSoftmaxInPlace(logits []float32, frames, vocab int) {
 	}
 }
 
-// GreedyChar is a decoded character span from greedy CTC decoding.
+// GreedyChar is a decoded non-space character span from greedy CTC decoding.
 type GreedyChar struct {
 	Rune       rune
 	StartFrame int
@@ -81,10 +81,7 @@ type GreedyChar struct {
 	Confidence float64
 }
 
-// GreedyWord is a pseudo-word / character run from greedy CTC decoding.
-// Note: MMS_FA does not emit explicit space tokens, so pauses (runs of blank
-// frames) segment greedy runs into word-like tokens for coarse localisation
-// and chunk-level diagnostic output.
+// GreedyWord is a word decoded from greedy CTC output (split on ▁ space tokens or silence gaps).
 type GreedyWord struct {
 	Text       string  `json:"text"`
 	StartMS    int64   `json:"start_ms"`
@@ -93,7 +90,7 @@ type GreedyWord struct {
 }
 
 // GreedyDecodeChars performs standard CTC greedy decoding (argmax per frame,
-// collapse consecutive duplicates, drop blank and special tokens).
+// collapse consecutive duplicates, drop blank, special, and word-space tokens).
 func GreedyDecodeChars(em *Emissions, vocab *Vocab) []GreedyChar {
 	if em == nil || em.Frames == 0 || vocab == nil {
 		return nil
@@ -111,7 +108,7 @@ func GreedyDecodeChars(em *Emissions, vocab *Vocab) []GreedyChar {
 			}
 		}
 		if bestID == prevID {
-			if len(out) > 0 && !vocab.IsSpecial(bestID) {
+			if len(out) > 0 && !vocab.IsSpecial(bestID) && !vocab.IsSpace(bestID) {
 				last := &out[len(out)-1]
 				if last.EndFrame == t {
 					last.EndFrame = t + 1
@@ -125,11 +122,10 @@ func GreedyDecodeChars(em *Emissions, vocab *Vocab) []GreedyChar {
 			continue
 		}
 		prevID = bestID
-		if vocab.IsSpecial(bestID) {
+		if vocab.IsSpecial(bestID) || vocab.IsSpace(bestID) {
 			continue
 		}
-		tok := vocab.IDToToken[bestID]
-		r := []rune(tok)[0]
+		r := []rune(vocab.IDToToken[bestID])[0]
 		out = append(out, GreedyChar{
 			Rune:       r,
 			StartFrame: t,
@@ -142,7 +138,7 @@ func GreedyDecodeChars(em *Emissions, vocab *Vocab) []GreedyChar {
 	return out
 }
 
-// GreedyDecodeString returns the concatenated character string from greedy CTC decoding.
+// GreedyDecodeString returns the concatenated non-space character string from greedy CTC decoding.
 func GreedyDecodeString(em *Emissions, vocab *Vocab) string {
 	chars := GreedyDecodeChars(em, vocab)
 	runes := make([]rune, len(chars))
@@ -152,23 +148,22 @@ func GreedyDecodeString(em *Emissions, vocab *Vocab) string {
 	return string(runes)
 }
 
-// GreedyDecodeWords groups greedy decoded characters into runs separated by
-// silence/blank gaps of at least gapFrames frames (e.g. 5 frames = 100ms).
+// GreedyDecodeWords decodes word tokens using QuartzNet's explicit ▁ space token
+// (as well as silence gaps >= gapFrames).
 func GreedyDecodeWords(em *Emissions, vocab *Vocab, gapFrames int) []GreedyWord {
-	if gapFrames < 1 {
-		gapFrames = 5
-	}
-	chars := GreedyDecodeChars(em, vocab)
-	if len(chars) == 0 {
+	if em == nil || em.Frames == 0 || vocab == nil {
 		return nil
+	}
+	if gapFrames < 1 {
+		gapFrames = 8
 	}
 	var words []GreedyWord
 	var buf []rune
-	startMS := chars[0].StartMS
-	endMS := chars[0].EndMS
-	prevEndFrame := chars[0].EndFrame
+	var startMS, endMS int64
+	lastCharFrame := -1
 	var confSum float64
 	confCount := 0
+	prevID := -1
 
 	flush := func() {
 		if len(buf) == 0 {
@@ -189,15 +184,42 @@ func GreedyDecodeWords(em *Emissions, vocab *Vocab, gapFrames int) []GreedyWord 
 		confCount = 0
 	}
 
-	for i, ch := range chars {
-		if i > 0 && ch.StartFrame-prevEndFrame >= gapFrames {
-			flush()
-			startMS = ch.StartMS
+	for t := 0; t < em.Frames; t++ {
+		row := em.Row(t)
+		bestID := 0
+		bestLP := row[0]
+		for c := 1; c < len(row); c++ {
+			if row[c] > bestLP {
+				bestLP = row[c]
+				bestID = c
+			}
 		}
-		buf = append(buf, ch.Rune)
-		endMS = ch.EndMS
-		prevEndFrame = ch.EndFrame
-		confSum += ch.Confidence
+		if bestID == prevID {
+			if len(buf) > 0 && !vocab.IsSpecial(bestID) && !vocab.IsSpace(bestID) {
+				endMS = em.FrameEndMS(t)
+				lastCharFrame = t
+			}
+			continue
+		}
+		prevID = bestID
+		if vocab.IsSpace(bestID) {
+			flush()
+			continue
+		}
+		if vocab.IsSpecial(bestID) {
+			continue
+		}
+		if len(buf) > 0 && lastCharFrame >= 0 && t-lastCharFrame >= gapFrames {
+			flush()
+		}
+		if len(buf) == 0 {
+			startMS = em.FrameStartMS(t)
+		}
+		r := []rune(vocab.IDToToken[bestID])[0]
+		buf = append(buf, r)
+		endMS = em.FrameEndMS(t)
+		lastCharFrame = t
+		confSum += math.Exp(float64(bestLP))
 		confCount++
 	}
 	flush()

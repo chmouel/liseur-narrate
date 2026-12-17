@@ -194,16 +194,32 @@ func ReadBook(filePath string) (*Book, error) {
 }
 
 // BuildBook constructs a Book (passages, words, UTF-16 offsets, normalized char stream)
-// from already-extracted chapters. Exported for unit testing.
+// from already-extracted chapters using the default ASCII normalizer.
+// Call NormalizeWith(vocab.NormalizeWord) once the target language vocabulary is loaded.
 func BuildBook(digest, lang string, chapters []Chapter) (*Book, error) {
 	book := &Book{
 		Digest:   digest,
 		Language: lang,
 		Chapters: chapters,
 	}
+	if err := book.NormalizeWith(NormalizeForModel); err != nil {
+		return nil, err
+	}
+	return book, nil
+}
+
+// NormalizeWith rebuilds Passages, Words, NormChars, and NormText using normalizeWord
+// (typically vocab.NormalizeWord for the selected QuartzNet language model).
+func (book *Book) NormalizeWith(normalizeWord func(string) string) error {
+	if normalizeWord == nil {
+		normalizeWord = NormalizeForModel
+	}
+	book.Passages = book.Passages[:0]
+	book.Words = book.Words[:0]
+	book.NormChars = book.NormChars[:0]
 
 	var normBuf strings.Builder
-	for chIdx, ch := range chapters {
+	for chIdx, ch := range book.Chapters {
 		spans := SplitPassages(ch.Text)
 		for _, sp := range spans {
 			firstWord := len(book.Words)
@@ -215,10 +231,10 @@ func BuildBook(digest, lang string, chapters []Chapter) (*Book, error) {
 			for _, part := range parts {
 				partLen := utf16Len(part)
 				end := offset + partLen
-				normWord := NormalizeForModel(part)
+				normWord := normalizeWord(part)
 				if normWord != "" {
 					if len(book.Words) >= MaxBookWords {
-						return nil, errors.New("EPUB exceeds 600,000 tokens")
+						return errors.New("EPUB exceeds 600,000 tokens")
 					}
 					wIdx := len(book.Words)
 					firstChar := len(book.NormChars)
@@ -263,7 +279,7 @@ func BuildBook(digest, lang string, chapters []Chapter) (*Book, error) {
 	}
 
 	book.NormText = normBuf.String()
-	return book, nil
+	return nil
 }
 
 // PassageSpan is a canonical quote and its UTF-16 code-unit interval inside a chapter.

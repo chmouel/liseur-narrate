@@ -5,7 +5,7 @@ services:
     ports:
       - "127.0.0.1:8765:8765"
     environment:
-      LISEUR_SETUP_MODEL: "1"
+      LISEUR_ALLOW_DOWNLOAD: "1"
     volumes:
       - transcribe-data:/data
       - transcribe-models:/data/cache/liseur-transcribe

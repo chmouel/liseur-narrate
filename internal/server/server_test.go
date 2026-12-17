@@ -179,7 +179,7 @@ func TestHTTPContractUploadPauseRestartAndMismatch(t *testing.T) {
 
 	dataDir := filepath.Join(tmp, "jobs")
 	eng := &fakeEngine{
-		vocab: ctc.DefaultMMSVocab(),
+		vocab: ctc.DefaultEnglishVocab(),
 		text:  epub.NormalizeForModel(text),
 		delay: 150 * time.Millisecond,
 	}
@@ -309,7 +309,7 @@ func TestHTTPContractUploadPauseRestartAndMismatch(t *testing.T) {
 
 	// 5. Test mismatch returns 422 book_mismatch.
 	badEng := &fakeEngine{
-		vocab: ctc.DefaultMMSVocab(),
+		vocab: ctc.DefaultEnglishVocab(),
 		text:  "completelyunrelatedaudiobookaboutabluewhale",
 	}
 	mgr2 := jobs.NewManager(jobs.Config{
@@ -346,7 +346,7 @@ func TestLocalUnixSocketEndpoint(t *testing.T) {
 	makeTestAudio(t, m4bPath, "3")
 
 	eng := &fakeEngine{
-		vocab: ctc.DefaultMMSVocab(),
+		vocab: ctc.DefaultEnglishVocab(),
 		text:  epub.NormalizeForModel(text),
 	}
 	mgr := jobs.NewManager(jobs.Config{

@@ -19,35 +19,50 @@ import (
 	"github.com/chmouel/liseur-transcribe/internal/transcript"
 )
 
-func TestRealModelEndToEndFrenchAndEnglish(t *testing.T) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		t.Skip("no home dir")
+type testModelProvider struct {
+	mgr *ctc.ModelManager
+}
+
+func (p testModelProvider) Acquire(ctx context.Context, lang string) (jobs.EmissionEngine, error) {
+	return p.mgr.Acquire(ctx, lang)
+}
+
+func TestLanguagePrecedence(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	if got := jobs.ResolveLanguage(strPtr("fr-FR"), "en-GB", strPtr("es")); got != "fr" {
+		t.Fatalf("got %q, want fr", got)
 	}
-	modelDir := os.Getenv("LISEUR_MODEL_DIR")
-	if modelDir == "" {
-		modelDir = filepath.Join(home, ".cache", "liseur-transcribe", "models", "mms-fa")
+	if got := jobs.ResolveLanguage(nil, "en-GB", strPtr("es")); got != "en" {
+		t.Fatalf("got %q, want en", got)
 	}
-	if _, err := os.Stat(filepath.Join(modelDir, "model.onnx")); err != nil {
-		t.Skipf("model not installed at %s", modelDir)
+	if got := jobs.ResolveLanguage(nil, "", strPtr("it-IT")); got != "it" {
+		t.Fatalf("got %q, want it", got)
 	}
+}
+
+func TestRealQuartzNetEndToEndLanguages(t *testing.T) {
 	if _, err := exec.LookPath("espeak-ng"); err != nil {
 		t.Skip("espeak-ng not installed")
 	}
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not installed")
 	}
-
-	emitter, err := ctc.NewEmitter(modelDir, "", 4)
+	home, err := os.UserHomeDir()
 	if err != nil {
-		t.Fatalf("NewEmitter: %v", err)
+		t.Skip("no home dir")
 	}
-	defer emitter.Close()
+	cacheDir := filepath.Join(home, ".cache", "liseur-transcribe")
+	models := &ctc.ModelManager{
+		CacheDir:      cacheDir,
+		Threads:       2,
+		AllowDownload: true,
+	}
+	defer models.Close()
 
 	mgr := jobs.NewManager(jobs.Config{
 		DataDir:      filepath.Join(t.TempDir(), "jobs"),
 		ChunkSeconds: 30,
-		Engine:       emitter,
+		Provider:     testModelProvider{mgr: models},
 	})
 	if err := mgr.Start(context.Background()); err != nil {
 		t.Fatal(err)
@@ -59,14 +74,16 @@ func TestRealModelEndToEndFrenchAndEnglish(t *testing.T) {
 
 	cases := []struct {
 		name     string
-		lang     string
+		epubLang string
+		reqLang  string // empty tests EPUB metadata auto-selection
 		voice    string
 		passages []string
 	}{
 		{
-			name:  "English",
-			lang:  "en",
-			voice: "en",
+			name:     "English",
+			epubLang: "en-GB",
+			reqLang:  "",
+			voice:    "en",
 			passages: []string{
 				"The rain had stopped and the morning sun shone brightly over the quiet valley.",
 				"A cool breeze carried the scent of pine trees along the narrow mountain road.",
@@ -74,13 +91,36 @@ func TestRealModelEndToEndFrenchAndEnglish(t *testing.T) {
 			},
 		},
 		{
-			name:  "French",
-			lang:  "fr",
-			voice: "fr",
+			name:     "French",
+			epubLang: "fr-CA",
+			reqLang:  "fr-FR",
+			voice:    "fr",
 			passages: []string{
-				"Le soleil du matin éclairait doucement les collines vertes et les grands arbres.",
+				"Bonjour tout le monde, nous marchions ensemble sur le petit chemin qui mène vers la rivière.",
 				"Un vent léger traversait la vallée calme autour du vieux village de pierre.",
-				"Nous marchions ensemble sur le petit chemin qui mène vers la rivière.",
+				"Les habitants ouvraient leurs volets en bois peint sur la place centrale.",
+			},
+		},
+		{
+			name:     "Italian",
+			epubLang: "it",
+			reqLang:  "",
+			voice:    "it",
+			passages: []string{
+				"Il sole del mattino illuminava lentamente le colline verdi e i grandi alberi.",
+				"Una brezza leggera attraversava la valle tranquilla intorno al vecchio paese di pietra.",
+				"Camminavamo insieme lungo il piccolo sentiero che porta verso il fiume.",
+			},
+		},
+		{
+			name:     "Spanish",
+			epubLang: "es-ES",
+			reqLang:  "",
+			voice:    "es",
+			passages: []string{
+				"El sol de la mañana iluminaba suavemente las colinas verdes y los grandes árboles.",
+				"Una brisa ligera cruzaba el valle tranquilo alrededor del viejo pueblo de piedra.",
+				"Caminábamos juntos por el pequeño sendero que lleva hacia el río.",
 			},
 		},
 	}
@@ -88,7 +128,7 @@ func TestRealModelEndToEndFrenchAndEnglish(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fullText := strings.Join(tc.passages, " ")
-			epubBytes := makeTestEPUB(t, tc.lang, fullText)
+			epubBytes := makeTestEPUB(t, tc.epubLang, fullText)
 
 			dir := t.TempDir()
 			wavPath := filepath.Join(dir, "speech.wav")
@@ -104,9 +144,14 @@ func TestRealModelEndToEndFrenchAndEnglish(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			url := ts.URL + "/jobs?wait=1"
+			if tc.reqLang != "" {
+				url = ts.URL + "/jobs?language=" + tc.reqLang + "&wait=1"
+			}
+
 			t0 := time.Now()
 			body, ct := makeMultipart(t, epubBytes, "m4b", "book.m4b", [][]byte{m4bBytes})
-			resp, err := http.Post(ts.URL+"/jobs?language="+tc.lang+"&wait=1", ct, body)
+			resp, err := http.Post(url, ct, body)
 			elapsed := time.Since(t0)
 			if err != nil {
 				t.Fatal(err)
@@ -123,8 +168,8 @@ func TestRealModelEndToEndFrenchAndEnglish(t *testing.T) {
 				t.Fatal(err)
 			}
 			rtf := elapsed.Seconds() / (float64(hdr.DurationMS) / 1000.0)
-			t.Logf("%s: duration=%dms elapsed=%v rtf=%.3f passages=%d coverage=%.2f%% matched_text=%.2f%% matched_speech=%.2f%%",
-				tc.name, hdr.DurationMS, elapsed, rtf,
+			t.Logf("%s: engine=%v duration=%dms elapsed=%v rtf=%.4f (%.1fx) passages=%d coverage=%.2f%% matched_text=%.2f%% matched_speech=%.2f%%",
+				tc.name, hdr.Engines, hdr.DurationMS, elapsed, rtf, 1.0/rtf,
 				hdr.Alignment.Passages,
 				hdr.Alignment.PassageCoverage*100,
 				hdr.Alignment.MatchedText*100,
@@ -134,7 +179,6 @@ func TestRealModelEndToEndFrenchAndEnglish(t *testing.T) {
 				t.Fatalf("expected at least 2 aligned passages, got %d", hdr.Alignment.Passages)
 			}
 
-			// Verify every passage has monotonic words and exact canonical quotes.
 			var totalWords int
 			for _, line := range lines[1:] {
 				var ch transcript.ChunkLine
@@ -143,16 +187,12 @@ func TestRealModelEndToEndFrenchAndEnglish(t *testing.T) {
 				}
 				for _, p := range ch.Passages {
 					totalWords += len(p.Words)
-					t.Logf("  passage [%d..%d ms] match=%.3f words=%d quote=%q",
-						p.StartMS, p.EndMS, p.Match, len(p.Words), p.Text)
 				}
 			}
 			if totalWords < 10 {
 				t.Fatalf("expected >= 10 aligned words, got %d", totalWords)
 			}
 
-			// If local liseur-sync checkout exists, validate the exact .transcribe file
-			// through liseur-sync's unmodified audiomap.ReadTranscript!
 			liseurSyncDir := "/home/chmouel/git/perso/liseur-sync"
 			if _, err := os.Stat(filepath.Join(liseurSyncDir, "go.mod")); err == nil {
 				verifyWithLiseurSync(t, liseurSyncDir, epubBytes, raw, hdr)
@@ -160,7 +200,6 @@ func TestRealModelEndToEndFrenchAndEnglish(t *testing.T) {
 		})
 	}
 
-	// Real-model cross-language mismatch rejection test: French audio vs English EPUB.
 	t.Run("MismatchRejection", func(t *testing.T) {
 		enEPUB := makeTestEPUB(t, "en", "The rain had stopped and the morning sun shone brightly over the quiet valley. A cool breeze carried the scent of pine trees along the narrow mountain road.")
 		dir := t.TempDir()
@@ -197,8 +236,6 @@ func verifyWithLiseurSync(t *testing.T, liseurSyncDir string, epubBytes, transcr
 	_ = os.WriteFile(epubPath, epubBytes, 0o600)
 	_ = os.WriteFile(trPath, transcribeBytes, 0o600)
 
-	// Isolated harness in t.TempDir() that symlinks liseur-sync's unmodified internal/
-	// without touching the liseur-sync working tree.
 	harnessDir := filepath.Join(dir, "harness")
 	if err := os.MkdirAll(harnessDir, 0o700); err != nil {
 		t.Fatal(err)

@@ -22,6 +22,41 @@ type EmissionEngine interface {
 	Info() ctc.ModelInfo
 }
 
+// EngineProvider resolves and loads the QuartzNet model for a given language.
+type EngineProvider interface {
+	Acquire(ctx context.Context, lang string) (EmissionEngine, error)
+}
+
+// StaticProvider wraps a single fixed EmissionEngine (primarily for unit tests).
+type StaticProvider struct {
+	Engine EmissionEngine
+}
+
+func (p StaticProvider) Acquire(_ context.Context, _ string) (EmissionEngine, error) {
+	return p.Engine, nil
+}
+
+// ResolveLanguage applies the required precedence:
+//  1. Explicit language supplied in the job request
+//  2. EPUB language metadata
+//  3. Configured server default
+func ResolveLanguage(requestLang *string, epubLang string, defaultLang *string) string {
+	if requestLang != nil {
+		if c := ctc.NormalizeLanguage(*requestLang); c != "" {
+			return c
+		}
+	}
+	if c := ctc.NormalizeLanguage(epubLang); c != "" {
+		return c
+	}
+	if defaultLang != nil {
+		if c := ctc.NormalizeLanguage(*defaultLang); c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
 // ProgressReporter receives pipeline stage and audio progress updates.
 type ProgressReporter interface {
 	OnStage(stage string, durationMS int64)
@@ -35,10 +70,12 @@ type PipelineConfig struct {
 	Audio            audio.Source
 	RecordingVersion []FileVersion
 	Language         *string
+	DefaultLanguage  *string
 	ChunkSeconds     int
 	OutputPath       string
 	EmissionsDir     string
 	Engine           EmissionEngine
+	Provider         EngineProvider
 	Gate             *CPUGate
 	Progress         ProgressReporter
 }
@@ -89,8 +126,25 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 		return nil, 0, errors.New("recording contains no audio")
 	}
 
-	modelInfo := cfg.Engine.Info()
-	vocab := cfg.Engine.Vocab()
+	resolvedLang := ResolveLanguage(cfg.Language, book.Language, cfg.DefaultLanguage)
+	engine := cfg.Engine
+	if engine == nil {
+		if cfg.Provider == nil {
+			return nil, meta.DurationMS, errors.New("no CTC engine provider configured")
+		}
+		reportStage("preparing", meta.DurationMS)
+		engine, err = cfg.Provider.Acquire(ctx, resolvedLang)
+		if err != nil {
+			return nil, meta.DurationMS, fmt.Errorf("prepare model (%s): %w", resolvedLang, err)
+		}
+	}
+
+	if err := book.NormalizeWith(engine.Vocab().NormalizeWord); err != nil {
+		return nil, meta.DurationMS, fmt.Errorf("normalize epub for model vocab: %w", err)
+	}
+
+	modelInfo := engine.Info()
+	vocab := engine.Vocab()
 	key := CheckpointKey{
 		ModelID:          modelInfo.ID,
 		ModelSHA256:      modelInfo.SHA256,
@@ -116,7 +170,7 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 	// Early book-pair validation for recordings >= 10 minutes when starting fresh.
 	if meta.DurationMS >= 600_000 && !hasCheckpoint {
 		reportStage("checking", meta.DurationMS)
-		if err := checkPair(ctx, cfg.Audio, meta, book, cfg.Engine, cfg.Gate); err != nil {
+		if err := checkPair(ctx, cfg.Audio, meta, book, engine, cfg.Gate); err != nil {
 			return nil, meta.DurationMS, err
 		}
 	}
@@ -141,7 +195,7 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 				}
 			}
 
-			em, err := cfg.Engine.EmitPCM16(ch.PCM, ch.StartMS, ch.EndMS)
+			em, err := engine.EmitPCM16(ch.PCM, ch.StartMS, ch.EndMS)
 			if err != nil {
 				return fmt.Errorf("emit chunk [%d,%d): %w", ch.StartMS, ch.EndMS, err)
 			}
@@ -155,7 +209,7 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 				return fmt.Errorf("save emission chunk %d: %w", idx, err)
 			}
 
-			greedyWords := ctc.GreedyDecodeWords(em, vocab, 5)
+			greedyWords := ctc.GreedyDecodeWords(em, vocab, 8)
 			manifest.Chunks = append(manifest.Chunks, ChunkMeta{
 				Index:   idx,
 				StartMS: ch.StartMS,
@@ -217,12 +271,17 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 		return nil, meta.DurationMS, err
 	}
 
+	hdrLang := cfg.Language
+	if hdrLang == nil && resolvedLang != "" {
+		l := resolvedLang
+		hdrLang = &l
+	}
 	hdr := transcript.Header{
 		AudioSHA256:  meta.AudioSHA256,
 		Chapters:     meta.Chapters,
 		DurationMS:   meta.DurationMS,
 		EPUBSHA256:   book.Digest,
-		Language:     cfg.Language,
+		Language:     hdrLang,
 		Engines:      []string{modelInfo.ID},
 		ChunkSeconds: cfg.ChunkSeconds,
 		Alignment:    &res.Summary,

@@ -179,7 +179,7 @@ func TestPauseRestartAndResumeFromCheckpoint(t *testing.T) {
 	makeSmallEPUB(t, epubPath, text)
 
 	eng := &countingEngine{
-		vocab:   ctc.DefaultMMSVocab(),
+		vocab:   ctc.DefaultEnglishVocab(),
 		modelID: "test-ctc",
 		sha:     "111",
 		text:    epub.NormalizeForModel(text),
@@ -237,7 +237,7 @@ func TestPauseRestartAndResumeFromCheckpoint(t *testing.T) {
 
 	// Restart a fresh manager on the same dataDir: paused job must remain paused.
 	eng2 := &countingEngine{
-		vocab:   ctc.DefaultMMSVocab(),
+		vocab:   ctc.DefaultEnglishVocab(),
 		modelID: "test-ctc",
 		sha:     "111",
 		text:    epub.NormalizeForModel(text),

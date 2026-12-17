@@ -22,7 +22,7 @@ func TestPublishRoundTrip(t *testing.T) {
 		DurationMS:   4000,
 		Chapters:     []audio.Chapter{{Title: "Ch 1", StartMS: 0, EndMS: 4000}},
 		Language:     &lang,
-		Engines:      []string{ctc.MMSModelID},
+		Engines:      []string{"quartznet15x5-fr-fp32"},
 		ChunkSeconds: 30,
 		Alignment: &alignment.Summary{
 			Passages:        1,
@@ -32,8 +32,8 @@ func TestPublishRoundTrip(t *testing.T) {
 		},
 	}
 	chunks := []ChunkLine{
-		{StartMS: 0, EndMS: 2000, Engine: ctc.MMSModelID, Words: []ctc.GreedyWord{{Text: "bonjour", StartMS: 100, EndMS: 600, Confidence: 0.9}}},
-		{StartMS: 2000, EndMS: 4000, Engine: ctc.MMSModelID},
+		{StartMS: 0, EndMS: 2000, Engine: "quartznet15x5-fr-fp32", Words: []ctc.GreedyWord{{Text: "bonjour", StartMS: 100, EndMS: 600, Confidence: 0.9}}},
+		{StartMS: 2000, EndMS: 4000, Engine: "quartznet15x5-fr-fp32"},
 	}
 	passages := []alignment.AlignedPassage{
 		{

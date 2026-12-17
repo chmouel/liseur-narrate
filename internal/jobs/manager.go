@@ -105,6 +105,7 @@ type Config struct {
 	CPULimit     int
 	Retention    time.Duration
 	Engine       EmissionEngine
+	Provider     EngineProvider
 }
 
 // Manager owns the FIFO queue, single worker, persistent job metadata, and change notifications.
@@ -715,10 +716,12 @@ func (m *Manager) runJob(ctx context.Context, job *Job) {
 		Audio:            src,
 		RecordingVersion: versions,
 		Language:         job.Language,
+		DefaultLanguage:  m.cfg.Language,
 		ChunkSeconds:     m.cfg.ChunkSeconds,
 		OutputPath:       m.ResultPath(job.ID),
 		EmissionsDir:     filepath.Join(dir, "emissions"),
 		Engine:           m.cfg.Engine,
+		Provider:         m.cfg.Provider,
 		Gate:             gate,
 		Progress:         prog,
 	})
