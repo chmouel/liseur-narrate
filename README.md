@@ -1,71 +1,64 @@
 # liseur-transcribe
 
-liseur-transcribe matches an M4B audiobook to an EPUB and writes word
-and passage timings to a `.transcribe` file. Both originals stay intact.
+Native Go CTC forced alignment server powered by ONNX Runtime. Matches an
+audiobook (`.m4b` or ordered `.mp3`/`.ogg`/`.opus` tracks) directly to its
+EPUB and emits `.transcribe` v1 word and passage timings compatible with
+[Liseur Sync](https://github.com/chmouel/liseur-sync). Both originals remain
+intact.
 
 ## Install and run
 
-On Linux, install Python 3.12, uv, FFmpeg and ffprobe. The GPU setup also
-requires a Vulkan driver and loader, glslc, a C++ compiler, CMake and Ninja.
-Setup uses Bash, curl, sha256sum, tar and bzip2.
+Requires Go 1.26+, FFmpeg, ffprobe, and ONNX Runtime (`libonnxruntime.so`).
+No Python or Node.js runtime is required.
 
 ```sh
-uv sync --locked --python 3.12
-scripts/setup hybrid
-uv run --offline liseur-transcribe "Book.m4b" "Book.epub" --language fr
+scripts/setup            # downloads ONNX Runtime + MMS forced-aligner FP32 ONNX model
+go build -o liseur-transcribe ./cmd/liseur-transcribe
+./liseur-transcribe serve --bind 127.0.0.1 --port 8765
 ```
 
-Setup downloads the models and builds whisper.cpp for Vulkan. Use
-`scripts/setup parakeet` or `scripts/setup vulkan` to install one engine.
-Models are cached locally and are not downloaded during transcription.
+Submit a book and wait for the `.transcribe` v1 output:
 
-The result is saved as `Book.transcribe` beside the audiobook. Use `-o FILE`
-to choose another destination. Existing files are not overwritten. Use
-matching editions and languages for the audiobook and EPUB. Abridged or
-noisy recordings may not align. The output contains book text, so keep it
-private.
+```sh
+curl -fS \
+  -F 'm4b=@Book.m4b' \
+  -F 'epub=@Book.epub' \
+  'http://127.0.0.1:8765/jobs?language=fr&wait=1' \
+  -o Book.transcribe
+```
 
-The default engine uses CPU and GPU together when available. Run
-`uv run --offline liseur-transcribe --help` for engine and load options.
-You can stop a run with Ctrl+C and repeat the command to resume it.
+The server has no authentication or TLS. Run it only on a trusted network.
 
 ## Container
+
+```sh
+docker compose up -d
+```
+
+Or run directly:
 
 ```sh
 docker run --rm -p 127.0.0.1:8765:8765 \
   -v transcribe-data:/data \
   -v transcribe-models:/data/cache/liseur-transcribe \
-  ghcr.io/chmouel/liseur-transcribe:latest serve
+  ghcr.io/chmouel/liseur-transcribe:latest serve --bind 0.0.0.0 --port 8765
 ```
 
-The container downloads Parakeet once into `transcribe-models` and keeps
-jobs in `transcribe-data`. Set `-e LISEUR_SETUP_PARAKEET=0` to skip downloads.
+The container downloads the MMS model once into `transcribe-models` when
+`LISEUR_SETUP_MODEL=1` (default) and persists jobs and checkpoints in
+`transcribe-data`. Mount a pre-populated model directory at `/model` with
+`-e LISEUR_MODEL_DIR=/model -e LISEUR_SETUP_MODEL=0` to run completely offline.
 
-To use your own model, add `-v /srv/models/parakeet:/model:ro` and
-`-e LISEUR_PARAKEET_MODEL_DIR=/model`. Mount the directory containing
-the three int8 ONNX files and `tokens.txt`.
+## Model
 
-## Server
+Production model: [`onnx-community/mms-300m-1130-forced-aligner-ONNX`](https://huggingface.co/onnx-community/mms-300m-1130-forced-aligner-ONNX)
+(ONNX export of Meta's Massively Multilingual Speech forced aligner,
+1,130+ languages including French and English, licensed under
+[CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)).
 
-```sh
-uv run --offline liseur-transcribe serve --bind 127.0.0.1 --port 8765
-```
-
-The server has no authentication or TLS. Use it only on a trusted network.
-[Liseur Sync](https://github.com/chmouel/liseur-sync) finds it on port 8765.
-
-```sh
-curl -fS -F 'm4b=@Book.m4b' -F 'epub=@Book.epub' \
-  'http://127.0.0.1:8765/jobs?language=fr&wait=1' -o Book.transcribe
-```
-
-See the [usage reference](docs/USAGE.md) for asynchronous jobs, resume
-and configuration. The [design](docs/DESIGN.md) describes alignment and the
-file format. See [Contributing](CONTRIBUTING.md) for development checks.
-
-The optional [Parakeet model](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3)
-was trained by NVIDIA and distributed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-Setup uses the sherpa-onnx project's quantized ONNX export.
+See [docs/DESIGN.md](docs/DESIGN.md) for the verified tensor signatures,
+alignment pipeline, and `.transcribe` v1 contract, and
+[docs/USAGE.md](docs/USAGE.md) for API and server configuration details.
 
 ## License
 

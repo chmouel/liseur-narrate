@@ -1,9 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# FFmpeg is built from source because the packaged one pulls ~400 MB of
-# libraries. Only audio decoders plus the raw PCM muxer are kept, and the
-# binaries are static, so the runtime image needs no ffmpeg dependencies.
-FROM python:3.12-slim-trixie AS ffmpeg
+# Minimal static FFmpeg/ffprobe (audio decoders + raw PCM muxer only).
+FROM debian:trixie-slim AS ffmpeg
 
 ARG FFMPEG_VERSION=7.1
 ARG FFMPEG_SHA256=40973d44970dbc83ef302b0609f2e74982be2d85916dd2ee7472d30678a7abe6
@@ -32,49 +30,57 @@ RUN ./configure \
  && install -m 0755 ffmpeg ffprobe /usr/local/bin/
 
 
-FROM python:3.12-slim-trixie AS build
+# Build the native Go server (cgo enabled for onnxruntime_go dlopen/C API).
+FROM golang:1.26-trixie AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.15 /uv /usr/local/bin/uv
-ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    UV_PYTHON_DOWNLOADS=never
-
-WORKDIR /app
-COPY pyproject.toml uv.lock ./
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-install-project \
- && find /app/.venv -type d -name tests -prune -exec rm -rf {} +
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY cmd/ cmd/
+COPY internal/ internal/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/liseur-transcribe ./cmd/liseur-transcribe
 
 
-FROM python:3.12-slim-trixie
+# Runtime image: Go binary + ONNX Runtime shared library + static FFmpeg/ffprobe.
+# No Python runtime. No Node.js runtime.
+FROM debian:trixie-slim
 
-RUN rm -rf /usr/local/lib/python3.12/ensurepip \
-        /usr/local/lib/python3.12/site-packages/pip* /usr/local/bin/pip*
+ARG TARGETARCH
+ARG ORT_VERSION=1.32.0
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 libgomp1 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN case "${TARGETARCH}" in \
+        amd64) ORT_ARCH="x64" ;; \
+        arm64) ORT_ARCH="aarch64" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+ && curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}.tgz" -o /tmp/ort.tgz \
+ && tar -xzf /tmp/ort.tgz -C /tmp \
+ && cp -a "/tmp/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}/lib"/libonnxruntime.so* /usr/local/lib/ \
+ && rm -rf /tmp/ort.tgz "/tmp/onnxruntime-linux-${ORT_ARCH}-${ORT_VERSION}" \
+ && ldconfig
 
 COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
-COPY --from=build /app/.venv /app/.venv
-
-# Models cached by scripts/setup and server job state both live under $HOME.
-ENV HOME=/data \
-    XDG_CACHE_HOME=/data/cache \
-    PATH=/app/.venv/bin:$PATH \
-    LISEUR_SETUP_PARAKEET=1 \
-    PYTHONUNBUFFERED=1
-
-RUN apt-get update && apt-get install -y --no-install-recommends curl bzip2 ca-certificates libstdc++6 \
-    && rm -rf /var/lib/apt/lists/* && mkdir -p /data/cache \
-    && python3 -c "import sherpa_onnx"
-
-# Keep application updates separate from the large inference dependencies.
+COPY --from=builder /out/liseur-transcribe /usr/local/bin/liseur-transcribe
 COPY scripts/setup /usr/local/bin/liseur-transcribe-setup
 COPY scripts/container-entrypoint.sh /usr/local/bin/container-entrypoint
-RUN --mount=from=build,source=/usr/local/bin/uv,target=/usr/local/bin/uv \
-    --mount=type=bind,target=/src \
-    UV_PROJECT_ENVIRONMENT=/app/.venv uv sync --project /src --locked --no-dev --no-editable --no-cache \
- && liseur-transcribe serve --help >/dev/null
 
-VOLUME /data
+RUN chmod 0755 /usr/local/bin/liseur-transcribe /usr/local/bin/liseur-transcribe-setup /usr/local/bin/container-entrypoint \
+ && mkdir -p /data/cache /data/jobs
+
+ENV HOME=/data \
+    XDG_CACHE_HOME=/data/cache \
+    XDG_DATA_HOME=/data \
+    LISEUR_ORT_LIB=/usr/local/lib/libonnxruntime.so \
+    LISEUR_SETUP_MODEL=1
+
+VOLUME ["/data"]
 
 EXPOSE 8765
 ENTRYPOINT ["container-entrypoint"]
-CMD ["serve", "--port", "8765"]
+CMD ["serve", "--bind", "0.0.0.0", "--port", "8765"]

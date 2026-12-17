@@ -1,0 +1,430 @@
+package alignment
+
+import (
+	"math"
+	"sort"
+
+	"github.com/chmouel/liseur-transcribe/internal/ctc"
+	"github.com/chmouel/liseur-transcribe/internal/epub"
+)
+
+// GreedyPoint is a single character from greedy CTC decoding with its absolute timestamp.
+type GreedyPoint struct {
+	Rune    rune
+	TimeMS  int64
+	EndMS   int64
+	Frame   int
+	ChunkID int
+}
+
+// Anchor links an audio timestamp to a character offset in Book.NormChars.
+type Anchor struct {
+	TimeMS    int64
+	BookChar  int
+	GreedyIdx int
+}
+
+// Region is a bounded audio-to-text alignment window derived from reliable anchors.
+type Region struct {
+	StartMS   int64
+	EndMS     int64
+	StartChar int // inclusive index into Book.NormChars
+	EndChar   int // exclusive index into Book.NormChars
+	Anchors   int // number of reliable anchors supporting this region
+}
+
+// NGramIndex indexes globally unique character n-grams in Book.NormText.
+type NGramIndex struct {
+	N     int
+	Table map[string]int // ngram -> char offset, or -1 if non-unique
+}
+
+// BuildNGramIndex builds a unique character n-gram index for the normalized book text.
+func BuildNGramIndex(normText string, n int) *NGramIndex {
+	if n <= 0 {
+		n = chooseNGramSize(len(normText))
+	}
+	table := make(map[string]int, max(0, len(normText)-n+1))
+	for i := 0; i+n <= len(normText); i++ {
+		key := normText[i : i+n]
+		if _, exists := table[key]; exists {
+			table[key] = -1
+		} else {
+			table[key] = i
+		}
+	}
+	return &NGramIndex{N: n, Table: table}
+}
+
+func chooseNGramSize(bookLen int) int {
+	switch {
+	case bookLen < 120:
+		return 5
+	case bookLen < 1000:
+		return 6
+	default:
+		return 8
+	}
+}
+
+// Lookup returns the unique book char offset for key, or (-1, false) if absent or repeated.
+func (idx *NGramIndex) Lookup(key string) (int, bool) {
+	pos, ok := idx.Table[key]
+	if !ok || pos < 0 {
+		return -1, false
+	}
+	return pos, true
+}
+
+// CountUniqueHits counts distinct unique book n-gram positions matched by greedyText.
+func (idx *NGramIndex) CountUniqueHits(greedyText string) int {
+	if len(greedyText) < idx.N {
+		return 0
+	}
+	seen := make(map[int]struct{})
+	for i := 0; i+idx.N <= len(greedyText); i++ {
+		if pos, ok := idx.Lookup(greedyText[i : i+idx.N]); ok {
+			seen[pos] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+// GreedyPointsFromChunks extracts a flat monotonic timeline of greedy decoded characters
+// across ordered emission chunks.
+func GreedyPointsFromChunks(chunks []*ctc.Emissions, vocab *ctc.Vocab) []GreedyPoint {
+	var pts []GreedyPoint
+	for ci, em := range chunks {
+		chars := ctc.GreedyDecodeChars(em, vocab)
+		for _, ch := range chars {
+			pts = append(pts, GreedyPoint{
+				Rune:    ch.Rune,
+				TimeMS:  ch.StartMS,
+				EndMS:   ch.EndMS,
+				Frame:   ch.StartFrame,
+				ChunkID: ci,
+			})
+		}
+	}
+	return pts
+}
+
+// FindAnchors discovers candidate unique n-gram matches between greedy CTC output
+// and the EPUB, then filters outliers via monotonic LIS + piecewise RANSAC.
+func FindAnchors(idx *NGramIndex, greedy []GreedyPoint) []Anchor {
+	if len(greedy) < idx.N || idx == nil {
+		return nil
+	}
+	greedyStr := make([]byte, len(greedy))
+	for i, p := range greedy {
+		greedyStr[i] = byte(p.Rune)
+	}
+	s := string(greedyStr)
+
+	var raw []Anchor
+	for i := 0; i+idx.N <= len(s); i++ {
+		if bookPos, ok := idx.Lookup(s[i : i+idx.N]); ok {
+			raw = append(raw, Anchor{
+				TimeMS:    greedy[i].TimeMS,
+				BookChar:  bookPos,
+				GreedyIdx: i,
+			})
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+
+	// Step 1: Longest Increasing Subsequence on BookChar (ordered by TimeMS/GreedyIdx).
+	// This immediately discards repeated trailers or spurious out-of-order hits.
+	mono := monotonicChain(raw)
+	if len(mono) <= 3 {
+		return mono
+	}
+
+	// Step 2: Piecewise RANSAC outlier rejection to remove isolated collisions
+	// that happen to be monotonic but sit far from the local narration rate.
+	return piecewiseRANSAC(mono)
+}
+
+func monotonicChain(raw []Anchor) []Anchor {
+	n := len(raw)
+	if n == 0 {
+		return nil
+	}
+	ends := make([]int, 0, n)       // BookChar values of LIS tails
+	endIdx := make([]int, 0, n)     // index into raw
+	prev := make([]int, n)          // predecessor index in raw
+	for i := range prev {
+		prev[i] = -1
+	}
+
+	for i, a := range raw {
+		k := sort.SearchInts(ends, a.BookChar)
+		if k < len(ends) && ends[k] == a.BookChar {
+			continue
+		}
+		if k > 0 {
+			prev[i] = endIdx[k-1]
+		}
+		if k == len(ends) {
+			ends = append(ends, a.BookChar)
+			endIdx = append(endIdx, i)
+		} else {
+			ends[k] = a.BookChar
+			endIdx[k] = i
+		}
+	}
+
+	chain := make([]Anchor, len(endIdx))
+	cur := endIdx[len(endIdx)-1]
+	for i := len(chain) - 1; i >= 0; i-- {
+		chain[i] = raw[cur]
+		cur = prev[cur]
+	}
+	return chain
+}
+
+// piecewiseRANSAC applies deterministic RANSAC in sliding windows so tempo changes
+// and skipped chapters are preserved while isolated false anchors are rejected.
+func piecewiseRANSAC(mono []Anchor) []Anchor {
+	const (
+		minRateCharsPerSec = 2.0
+		maxRateCharsPerSec = 45.0
+		inlierTolChars     = 350.0
+		windowSize         = 80
+	)
+	if len(mono) <= 4 {
+		return mono
+	}
+
+	keep := make([]bool, len(mono))
+	for start := 0; start < len(mono); start += windowSize / 2 {
+		end := min(len(mono), start+windowSize)
+		win := mono[start:end]
+		if len(win) < 3 {
+			for i := start; i < end; i++ {
+				keep[i] = true
+			}
+			continue
+		}
+		bestInliers := fitWindowRANSAC(win, minRateCharsPerSec, maxRateCharsPerSec, inlierTolChars)
+		for _, localIdx := range bestInliers {
+			keep[start+localIdx] = true
+		}
+		if end == len(mono) {
+			break
+		}
+	}
+
+	out := make([]Anchor, 0, len(mono))
+	for i, a := range mono {
+		if keep[i] {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func fitWindowRANSAC(win []Anchor, minSlope, maxSlope, tol float64) []int {
+	n := len(win)
+	// Deterministic stride over pairs to avoid any randomness and bound runtime.
+	step := max(1, n/24)
+	var best []int
+
+	for i := 0; i < n; i += step {
+		for j := i + 1; j < n; j += step {
+			dt := float64(win[j].TimeMS-win[i].TimeMS) / 1000.0
+			if dt <= 0.1 {
+				continue
+			}
+			slope := float64(win[j].BookChar-win[i].BookChar) / dt
+			if slope < minSlope || slope > maxSlope {
+				continue
+			}
+			intercept := float64(win[i].BookChar) - slope*(float64(win[i].TimeMS)/1000.0)
+			var inliers []int
+			for k := 0; k < n; k++ {
+				pred := slope*(float64(win[k].TimeMS)/1000.0) + intercept
+				if math.Abs(float64(win[k].BookChar)-pred) <= tol {
+					inliers = append(inliers, k)
+				}
+			}
+			if len(inliers) > len(best) {
+				best = inliers
+			}
+		}
+	}
+	if len(best) == 0 {
+		// Fallback: keep all points in this small window if no pair had dt > 0.1s.
+		all := make([]int, n)
+		for i := range all {
+			all[i] = i
+		}
+		return all
+	}
+	return best
+}
+
+// BuildRegions partitions reliable anchors into bounded alignment regions targeting
+// targetChars (~2,000) normalized characters per region, splitting cleanly at
+// discontinuities (skipped passages or extra spoken content).
+func BuildRegions(book *epub.Book, anchors []Anchor, audioDurationMS int64, targetChars int) []Region {
+	if len(anchors) == 0 || len(book.NormChars) == 0 {
+		return nil
+	}
+	if targetChars <= 0 {
+		targetChars = 2000
+	}
+
+	// First split anchors into continuous segments whenever there is a large
+	// mismatch between elapsed time and book character jump (e.g. skipped chapter
+	// or long narrator digression).
+	type segment struct {
+		anchors []Anchor
+	}
+	var segs []segment
+	segStart := 0
+	for i := 1; i < len(anchors); i++ {
+		dtSec := float64(anchors[i].TimeMS-anchors[i-1].TimeMS) / 1000.0
+		dc := float64(anchors[i].BookChar - anchors[i-1].BookChar)
+		// Expected narration is ~8-22 chars/sec. Flag a discontinuity if there's a big jump
+		// with implausible rate (< 1.5 chars/s over >15s or > 50 chars/s with >400 chars jump).
+		isBreak := false
+		if dtSec > 15.0 && dc/dtSec < 1.5 {
+			isBreak = true
+		}
+		if dc > 400 && (dtSec <= 0.1 || dc/dtSec > 50.0) {
+			isBreak = true
+		}
+		if isBreak {
+			segs = append(segs, segment{anchors: anchors[segStart:i]})
+			segStart = i
+		}
+	}
+	segs = append(segs, segment{anchors: anchors[segStart:]})
+
+	// Estimate average speaking rate (chars/sec) across anchors for boundary extrapolation.
+	avgRate := estimateSpeakingRate(anchors)
+	const edgeMarginMS = int64(300)
+
+	var regions []Region
+	for _, seg := range segs {
+		a := seg.anchors
+		if len(a) == 0 {
+			continue
+		}
+		// Partition this continuous segment into ~targetChars sub-regions.
+		i := 0
+		for i < len(a) {
+			j := i
+			for j+1 < len(a) && a[j+1].BookChar-a[i].BookChar < targetChars {
+				j++
+			}
+			// Snap region start/end to word boundaries and extend slightly to cover
+			// leading/trailing words before the first/after the last anchor in the segment.
+			startChar := a[i].BookChar
+			endChar := a[j].BookChar + 8 // include the n-gram itself
+			startMS := a[i].TimeMS
+			endMS := a[j].TimeMS + int64(math.Round(8.0/avgRate*1000.0))
+
+			if i == 0 {
+				// Extrapolate backward to cover passage/chapter start before first anchor.
+				leadChars := min(startChar, 300)
+				if startChar-leadChars > 0 {
+					// Snap to passage start if nearby.
+					leadChars = startChar - snapToPassageStart(book, startChar-leadChars)
+				}
+				leadMS := int64(math.Round(float64(leadChars)/avgRate*1000.0)) + edgeMarginMS
+				startChar = max(0, startChar-leadChars)
+				startMS = max(0, startMS-leadMS)
+			} else {
+				startChar = snapToWordStart(book, startChar)
+				startMS = max(0, startMS-edgeMarginMS)
+			}
+
+			if j == len(a)-1 {
+				// Extrapolate forward to cover trailing text after last anchor.
+				remChars := len(book.NormChars) - endChar
+				trailChars := min(remChars, 300)
+				if endChar+trailChars < len(book.NormChars) {
+					trailChars = snapToPassageEnd(book, endChar+trailChars) - endChar
+				}
+				trailMS := int64(math.Round(float64(trailChars)/avgRate*1000.0)) + edgeMarginMS
+				endChar = min(len(book.NormChars), endChar+trailChars)
+				endMS = min(audioDurationMS, endMS+trailMS)
+			} else {
+				// Extend smoothly to the next anchor's word start.
+				nextChar := snapToWordStart(book, a[j+1].BookChar)
+				if nextChar > endChar {
+					endChar = nextChar
+				}
+				endMS = min(audioDurationMS, a[j+1].TimeMS+edgeMarginMS)
+			}
+
+			if endChar > startChar && endMS > startMS {
+				regions = append(regions, Region{
+					StartMS:   startMS,
+					EndMS:     endMS,
+					StartChar: startChar,
+					EndChar:   endChar,
+					Anchors:   j - i + 1,
+				})
+			}
+			i = j + 1
+		}
+	}
+
+	// Ensure regions are strictly non-overlapping in BookChar.
+	for k := 1; k < len(regions); k++ {
+		if regions[k].StartChar < regions[k-1].EndChar {
+			regions[k].StartChar = regions[k-1].EndChar
+		}
+	}
+	return regions
+}
+
+func estimateSpeakingRate(anchors []Anchor) float64 {
+	if len(anchors) < 2 {
+		return 14.0
+	}
+	dt := float64(anchors[len(anchors)-1].TimeMS-anchors[0].TimeMS) / 1000.0
+	dc := float64(anchors[len(anchors)-1].BookChar - anchors[0].BookChar)
+	if dt <= 0.5 || dc <= 10 {
+		return 14.0
+	}
+	r := dc / dt
+	if r < 4.0 {
+		return 4.0
+	}
+	if r > 30.0 {
+		return 30.0
+	}
+	return r
+}
+
+func snapToWordStart(book *epub.Book, charIdx int) int {
+	if charIdx <= 0 || charIdx >= len(book.NormChars) {
+		return max(0, min(charIdx, len(book.NormChars)))
+	}
+	wIdx := book.NormChars[charIdx].WordIdx
+	return book.Words[wIdx].FirstChar
+}
+
+func snapToPassageStart(book *epub.Book, charIdx int) int {
+	if charIdx <= 0 || charIdx >= len(book.NormChars) {
+		return max(0, min(charIdx, len(book.NormChars)))
+	}
+	pIdx := book.NormChars[charIdx].PassageIdx
+	firstWord := book.Passages[pIdx].FirstWord
+	return book.Words[firstWord].FirstChar
+}
+
+func snapToPassageEnd(book *epub.Book, charIdx int) int {
+	if charIdx <= 0 || charIdx >= len(book.NormChars) {
+		return max(0, min(charIdx, len(book.NormChars)))
+	}
+	pIdx := book.NormChars[charIdx].PassageIdx
+	lastWord := book.Passages[pIdx].LastWord - 1
+	return book.Words[lastWord].LastChar
+}

@@ -1,47 +1,67 @@
 #!/usr/bin/env bash
-# Install local model files and a Vulkan-enabled whisper-cli in the user cache.
 set -euo pipefail
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/liseur-transcribe"
-mkdir -p "$cache"/{models,bin}
-tmp=$(mktemp -d "$cache/.setup.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
-cd "$tmp"
 
-fetch() {
-    curl -fsSL --retry 3 "$1" -o "$2"
-    echo "$3  $2" | sha256sum --check
+CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/liseur-transcribe"
+MODEL_DIR="${LISEUR_MODEL_DIR:-$CACHE_ROOT/models/mms-fa}"
+ORT_DIR="${LISEUR_ORT_DIR:-$CACHE_ROOT/ort}"
+
+ORT_VERSION="${ORT_VERSION:-1.32.0}"
+HF_BASE="https://huggingface.co/onnx-community/mms-300m-1130-forced-aligner-ONNX/resolve/main"
+MODEL_SHA256="429e5d05c62acc8a9264db874a1b131e359fc626e40c253ac7b1fe52b11149b4"
+
+install_ort() {
+    local arch ort_arch url tmp
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64|amd64) ort_arch="x64" ;;
+        aarch64|arm64) ort_arch="aarch64" ;;
+        *)
+            echo "Unsupported architecture for ONNX Runtime: $arch" >&2
+            exit 1
+            ;;
+    esac
+    mkdir -p "$ORT_DIR"
+    if [ -f "$ORT_DIR/libonnxruntime.so.$ORT_VERSION" ]; then
+        echo "ONNX Runtime $ORT_VERSION already installed in $ORT_DIR"
+        return 0
+    fi
+    url="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-${ort_arch}-${ORT_VERSION}.tgz"
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' RETURN
+    echo "Downloading ONNX Runtime $ORT_VERSION ($ort_arch)..."
+    curl -fsSL "$url" -o "$tmp/ort.tgz"
+    tar -xzf "$tmp/ort.tgz" -C "$tmp"
+    cp -a "$tmp/onnxruntime-linux-${ort_arch}-${ORT_VERSION}/lib"/libonnxruntime.so* "$ORT_DIR/"
+    echo "Installed ONNX Runtime into $ORT_DIR"
 }
 
-parakeet() {
-    local name=sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8
-    if [[ ! -d "$cache/models/$name" ]]; then
-        fetch "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$name.tar.bz2" model.tar.bz2 a2bc508667e1016024d4a335627c1f3d866a0b9e70a2279fed299b18e756e3d1
-        tar -xjf model.tar.bz2
-        mv "$name" "$cache/models/"
+install_model() {
+    mkdir -p "$MODEL_DIR"
+    for f in vocab.json config.json preprocessor_config.json; do
+        if [ ! -f "$MODEL_DIR/$f" ]; then
+            echo "Downloading $f..."
+            curl -fsSL "$HF_BASE/$f" -o "$MODEL_DIR/$f.tmp"
+            mv "$MODEL_DIR/$f.tmp" "$MODEL_DIR/$f"
+        fi
+    done
+    if [ -f "$MODEL_DIR/model.onnx" ]; then
+        echo "Verifying existing model.onnx..."
+        echo "$MODEL_SHA256  $MODEL_DIR/model.onnx" | sha256sum --check
+        return 0
     fi
+    echo "Downloading MMS forced-aligner FP32 ONNX model (~1.26 GB)..."
+    curl -fsSL "$HF_BASE/onnx/model.onnx" -o "$MODEL_DIR/model.onnx.tmp"
+    echo "$MODEL_SHA256  $MODEL_DIR/model.onnx.tmp" | sha256sum --check
+    mv "$MODEL_DIR/model.onnx.tmp" "$MODEL_DIR/model.onnx"
+    echo "Installed model into $MODEL_DIR"
 }
 
-vulkan() {
-    if [[ ! -x "$cache/bin/whisper-cli" ]]; then
-        fetch https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.321.tar.gz headers.tar.gz 7c1874f9186d9e7d5245e279cdccaa77a66ed8f52871b428630aeb771dc7623c
-        fetch https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.8.2.tar.gz whisper.tar.gz bcee25589bb8052d9e155369f6759a05729a2022d2a8085c1aa4345108523077
-        tar -xzf headers.tar.gz
-        tar -xzf whisper.tar.gz
-        export CPLUS_INCLUDE_PATH="$tmp/Vulkan-Headers-1.4.321/include"
-        cmake -G Ninja -S whisper.cpp-1.8.2 -B build -DGGML_VULKAN=ON \
-            -DVulkan_INCLUDE_DIR="$CPLUS_INCLUDE_PATH" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
-        cmake --build build --target whisper-cli -j "${JOBS:-4}"
-        mv build/bin/whisper-cli "$cache/bin/"
-    fi
-    if [[ ! -f "$cache/models/ggml-small-q5_1.bin" ]]; then
-        fetch https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin ggml-small-q5_1.bin 0ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb
-        mv ggml-small-q5_1.bin "$cache/models/"
-    fi
-}
-
-case "${1:-hybrid}" in
-    parakeet) parakeet ;;
-    vulkan) vulkan ;;
-    hybrid) vulkan; parakeet ;;
-    *) echo "usage: scripts/setup [hybrid|vulkan|parakeet]" >&2; exit 2 ;;
+case "${1:-all}" in
+    ort)   install_ort ;;
+    model) install_model ;;
+    all)   install_ort; install_model ;;
+    *)
+        echo "Usage: $0 [all|model|ort]" >&2
+        exit 1
+        ;;
 esac

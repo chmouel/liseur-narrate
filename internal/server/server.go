@@ -1,0 +1,610 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/chmouel/liseur-transcribe/internal/epub"
+	"github.com/chmouel/liseur-transcribe/internal/jobs"
+)
+
+//go:embed openapi.yaml
+var openAPISpec []byte
+
+const (
+	MaxUploadBytes int64 = 8 * 1024 * 1024 * 1024 // 8 GiB
+	MaxTracks            = 1000
+)
+
+type ctxKey int
+
+const unixSocketKey ctxKey = 1
+
+// WithUnixSocket marks a context as originating from the local Unix domain socket.
+func WithUnixSocket(ctx context.Context) context.Context {
+	return context.WithValue(ctx, unixSocketKey, true)
+}
+
+func isUnixRequest(r *http.Request) bool {
+	v, _ := r.Context().Value(unixSocketKey).(bool)
+	return v
+}
+
+// Server implements the Liseur Transcribe v1 HTTP API using net/http.
+type Server struct {
+	mgr *jobs.Manager
+	mux *http.ServeMux
+}
+
+// New creates a new HTTP API server backed by mgr.
+func New(mgr *jobs.Manager) *Server {
+	s := &Server{
+		mgr: mgr,
+		mux: http.NewServeMux(),
+	}
+	s.routes()
+	return s
+}
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	s.mux.HandleFunc("GET /openapi.yaml", s.handleOpenAPI)
+	s.mux.HandleFunc("POST /jobs", s.handleCreateUpload)
+	s.mux.HandleFunc("POST /jobs/local", s.handleCreateLocal)
+	s.mux.HandleFunc("GET /jobs/{id}", s.handleStatus)
+	s.mux.HandleFunc("DELETE /jobs/{id}", s.handleDelete)
+	s.mux.HandleFunc("GET /jobs/{id}/events", s.handleEvents)
+	s.mux.HandleFunc("POST /jobs/{id}/pause", s.handlePause)
+	s.mux.HandleFunc("POST /jobs/{id}/resume", s.handleResume)
+	s.mux.HandleFunc("GET /jobs/{id}/result", s.handleResult)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	s.mux.ServeHTTP(w, r)
+}
+
+// NewHTTPServer builds an *http.Server wired to s. Set unix=true for the Unix socket listener.
+func (s *Server) NewHTTPServer(unix bool) *http.Server {
+	srv := &http.Server{
+		Handler:           s,
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+	if unix {
+		srv.ConnContext = func(ctx context.Context, _ net.Conn) context.Context {
+			return WithUnixSocket(ctx)
+		}
+	}
+	return srv
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ready, busy, queued := s.mgr.Health()
+	transfers := []string{"upload", "tracks"}
+	if isUnixRequest(r) {
+		transfers = append(transfers, "local")
+	}
+	status := "ok"
+	code := http.StatusOK
+	if !ready {
+		status = "unavailable"
+		code = http.StatusServiceUnavailable
+	}
+	writeJSON(w, code, map[string]any{
+		"service":           "liseur-transcribe",
+		"api_version":       1,
+		"instance_id":       s.mgr.InstanceID(),
+		"transfers":         transfers,
+		"status":            status,
+		"busy":              busy,
+		"queued":            queued,
+		"max_upload_bytes":  MaxUploadBytes,
+		"retention_seconds": s.mgr.RetentionSeconds(),
+	})
+}
+
+func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/yaml")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(openAPISpec)
+}
+
+func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
+	lang, err := s.parseLanguage(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "multipart/form-data" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Expected a multipart upload")
+		return
+	}
+
+	mr, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Expected a multipart upload")
+		return
+	}
+
+	id := jobs.NewHexID()
+	staging := filepath.Join(s.mgr.DataDir(), "upload-"+id)
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		return
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(staging)
+		}
+	}()
+
+	var total int64
+	seenEPUB := false
+	seenM4B := false
+	trackCount := 0
+	epubHasher := sha256.New()
+	buf := make([]byte, 256*1024)
+
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "Invalid multipart upload")
+			return
+		}
+		field := part.FormName()
+		var outName string
+		switch field {
+		case "epub":
+			if seenEPUB {
+				_ = part.Close()
+				writeError(w, http.StatusBadRequest, "invalid_request", "Expected one EPUB and either M4B or tracks")
+				return
+			}
+			seenEPUB = true
+			outName = "book.epub"
+		case "m4b":
+			if seenM4B || trackCount > 0 {
+				_ = part.Close()
+				writeError(w, http.StatusBadRequest, "invalid_request", "Expected one EPUB and either M4B or tracks")
+				return
+			}
+			seenM4B = true
+			outName = "book.m4b"
+		case "tracks":
+			if seenM4B {
+				_ = part.Close()
+				writeError(w, http.StatusBadRequest, "invalid_request", "Expected one EPUB and either M4B or tracks")
+				return
+			}
+			ext := strings.ToLower(filepath.Ext(part.FileName()))
+			if !jobs.TrackExtensionAllowed(ext) || trackCount >= MaxTracks {
+				_ = part.Close()
+				writeError(w, http.StatusBadRequest, "invalid_request", "Invalid track format or count")
+				return
+			}
+			outName = fmt.Sprintf("track-%04d%s", trackCount, ext)
+			trackCount++
+		default:
+			_ = part.Close()
+			writeError(w, http.StatusBadRequest, "invalid_request", "Expected one EPUB and either M4B or tracks")
+			return
+		}
+
+		dst, err := os.OpenFile(filepath.Join(staging, outName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			_ = part.Close()
+			writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+			return
+		}
+
+		var partBytes int64
+		for {
+			n, rerr := part.Read(buf)
+			if n > 0 {
+				total += int64(n)
+				if total > MaxUploadBytes {
+					_ = dst.Close()
+					_ = part.Close()
+					writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Upload exceeds maximum size")
+					return
+				}
+				if _, werr := dst.Write(buf[:n]); werr != nil {
+					_ = dst.Close()
+					_ = part.Close()
+					writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+					return
+				}
+				if field == "epub" {
+					epubHasher.Write(buf[:n])
+				}
+				partBytes += int64(n)
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				_ = dst.Close()
+				_ = part.Close()
+				writeError(w, http.StatusBadRequest, "invalid_request", "Incomplete upload")
+				return
+			}
+		}
+		_ = dst.Close()
+		_ = part.Close()
+
+		if partBytes == 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "Empty upload")
+			return
+		}
+	}
+
+	if !seenEPUB || (!seenM4B && trackCount == 0) {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Missing recording or EPUB")
+		return
+	}
+
+	if err := epub.Validate(filepath.Join(staging, "book.epub")); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid EPUB")
+		return
+	}
+
+	snap, err := s.mgr.Enqueue(id, staging, lang, hex.EncodeToString(epubHasher.Sum(nil)), nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		return
+	}
+	cleanup = false
+
+	if r.URL.Query().Get("wait") == "1" {
+		s.serveResult(w, r, snap.ID, true)
+		return
+	}
+	writeJobResponse(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleCreateLocal(w http.ResponseWriter, r *http.Request) {
+	if !isUnixRequest(r) {
+		writeError(w, http.StatusNotFound, "not_found", "Not found")
+		return
+	}
+	lang, err := s.parseLanguage(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	var req struct {
+		EPUB   string   `json:"epub"`
+		M4B    string   `json:"m4b"`
+		Tracks []string `json:"tracks"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid JSON body")
+		return
+	}
+	if req.EPUB == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Expected an EPUB path")
+		return
+	}
+	hasM4B := req.M4B != ""
+	hasTracks := len(req.Tracks) > 0
+	if hasM4B == hasTracks || len(req.Tracks) > MaxTracks {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Expected either an M4B or 1..1000 tracks")
+		return
+	}
+
+	if !filepath.IsAbs(req.EPUB) || strings.ToLower(filepath.Ext(req.EPUB)) != ".epub" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid local input path or format")
+		return
+	}
+
+	recordings := []string{req.M4B}
+	if hasTracks {
+		recordings = req.Tracks
+	}
+	for _, p := range recordings {
+		if !filepath.IsAbs(p) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "Invalid local input path or format")
+			return
+		}
+		ext := strings.ToLower(filepath.Ext(p))
+		if hasTracks {
+			if !jobs.TrackExtensionAllowed(ext) {
+				writeError(w, http.StatusBadRequest, "invalid_request", "Invalid local input path or format")
+				return
+			}
+		} else if ext != ".m4b" {
+			writeError(w, http.StatusBadRequest, "invalid_request", "Invalid local input path or format")
+			return
+		}
+	}
+
+	if _, err := jobs.StatFileVersion(req.EPUB); err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "http_error", "Local input unavailable")
+		return
+	}
+	epubDigest, err := fileSHA256Hex(req.EPUB)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "http_error", "Local input unavailable")
+		return
+	}
+	versions := make([]jobs.FileVersion, 0, len(recordings))
+	for _, p := range recordings {
+		v, err := jobs.StatFileVersion(p)
+		if err != nil {
+			writeError(w, http.StatusUnprocessableEntity, "http_error", "Local input unavailable")
+			return
+		}
+		versions = append(versions, v)
+	}
+	if err := epub.Validate(req.EPUB); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid EPUB")
+		return
+	}
+
+	id := jobs.NewHexID()
+	staging := filepath.Join(s.mgr.DataDir(), "upload-"+id)
+	if err := os.MkdirAll(staging, 0o700); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		return
+	}
+	local := &jobs.LocalInputs{
+		EPUB:    req.EPUB,
+		M4B:     req.M4B,
+		Tracks:  req.Tracks,
+		Version: versions,
+	}
+	snap, err := s.mgr.Enqueue(id, staging, lang, epubDigest, local)
+	if err != nil {
+		_ = os.RemoveAll(staging)
+		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		return
+	}
+	writeJobResponse(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !jobs.IsValidJobID(id) {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	snap, err := s.mgr.Get(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	writeJobResponse(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !jobs.IsValidJobID(id) {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	err := s.mgr.Delete(id)
+	if errors.Is(err, jobs.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	if errors.Is(err, jobs.ErrInvalidState) {
+		writeError(w, http.StatusConflict, "invalid_state", "Job is still active")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !jobs.IsValidJobID(id) {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	snap, err := s.mgr.Pause(id)
+	if errors.Is(err, jobs.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	if errors.Is(err, jobs.ErrInvalidState) {
+		writeError(w, http.StatusConflict, "invalid_state", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		return
+	}
+	writeJobResponse(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !jobs.IsValidJobID(id) {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	snap, err := s.mgr.Resume(id)
+	if errors.Is(err, jobs.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	if errors.Is(err, jobs.ErrInvalidState) {
+		writeError(w, http.StatusConflict, "invalid_state", err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		return
+	}
+	writeJobResponse(w, http.StatusAccepted, snap)
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !jobs.IsValidJobID(id) {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	if _, err := s.mgr.Get(id); err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "internal_error", "Streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	var prevJSON string
+	for {
+		ch := s.mgr.Changed()
+		snap, err := s.mgr.Get(id)
+		if err != nil {
+			return
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			return
+		}
+		cur := string(raw)
+		if cur != prevJSON {
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", cur); err != nil {
+				return
+			}
+			flusher.Flush()
+			prevJSON = cur
+		}
+		if !jobs.IsActive(snap.State) || s.mgr.Stopping() {
+			return
+		}
+		timer := time.NewTimer(15 * time.Second)
+		select {
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		case <-ch:
+			timer.Stop()
+		case <-timer.C:
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !jobs.IsValidJobID(id) {
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	}
+	s.serveResult(w, r, id, r.URL.Query().Get("wait") == "1")
+}
+
+func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, wait bool) {
+	for {
+		ch := s.mgr.Changed()
+		snap, err := s.mgr.Get(id)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+			return
+		}
+		if !wait || !jobs.IsActive(snap.State) || s.mgr.Stopping() {
+			switch snap.State {
+			case jobs.StateDone:
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Disposition", `attachment; filename="book.transcribe"`)
+				w.Header().Set("Location", "/jobs/"+snap.ID)
+				w.Header().Set("Cache-Control", "no-store")
+				http.ServeFile(w, r, s.mgr.ResultPath(snap.ID))
+			case jobs.StateMismatch:
+				writeJobResponse(w, http.StatusUnprocessableEntity, snap)
+			default:
+				writeJobResponse(w, http.StatusConflict, snap)
+			}
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ch:
+		}
+	}
+}
+
+func (s *Server) parseLanguage(r *http.Request) (*string, error) {
+	if !r.URL.Query().Has("language") {
+		return s.mgr.DefaultLanguage(), nil
+	}
+	lang := r.URL.Query().Get("language")
+	if lang == "" {
+		return nil, nil
+	}
+	if !jobs.ValidateLanguage(lang) {
+		return nil, errors.New("Invalid language code")
+	}
+	return &lang, nil
+}
+
+func writeJobResponse(w http.ResponseWriter, status int, snap jobs.Snapshot) {
+	w.Header().Set("Location", "/jobs/"+snap.ID)
+	if jobs.IsActive(snap.State) {
+		w.Header().Set("Retry-After", "2")
+	}
+	writeJSON(w, status, snap)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{
+		"error_code": code,
+		"error":      msg,
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}

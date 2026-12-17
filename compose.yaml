@@ -1,0 +1,16 @@
+services:
+  liseur-transcribe:
+    build: .
+    image: ghcr.io/chmouel/liseur-transcribe:latest
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      LISEUR_SETUP_MODEL: "1"
+    volumes:
+      - transcribe-data:/data
+      - transcribe-models:/data/cache/liseur-transcribe
+    command: ["serve", "--bind", "0.0.0.0", "--port", "8765"]
+
+volumes:
+  transcribe-data:
+  transcribe-models:

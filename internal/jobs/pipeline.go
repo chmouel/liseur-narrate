@@ -1,0 +1,268 @@
+package jobs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/chmouel/liseur-transcribe/internal/alignment"
+	"github.com/chmouel/liseur-transcribe/internal/audio"
+	"github.com/chmouel/liseur-transcribe/internal/ctc"
+	"github.com/chmouel/liseur-transcribe/internal/epub"
+	"github.com/chmouel/liseur-transcribe/internal/transcript"
+)
+
+// EmissionEngine is the acoustic CTC emission backend (*ctc.Emitter in production).
+type EmissionEngine interface {
+	EmitPCM16(pcm []byte, startMS, endMS int64) (*ctc.Emissions, error)
+	Vocab() *ctc.Vocab
+	Info() ctc.ModelInfo
+}
+
+// ProgressReporter receives pipeline stage and audio progress updates.
+type ProgressReporter interface {
+	OnStage(stage string, durationMS int64)
+	OnProgress(savedMS, durationMS int64, speedX *float64)
+}
+
+// PipelineConfig controls a single alignment job run.
+type PipelineConfig struct {
+	EPUBPath         string
+	EPUBSHA256       string
+	Audio            audio.Source
+	RecordingVersion []FileVersion
+	Language         *string
+	ChunkSeconds     int
+	OutputPath       string
+	EmissionsDir     string
+	Engine           EmissionEngine
+	Gate             *CPUGate
+	Progress         ProgressReporter
+}
+
+// FileVersion captures stat identity to detect local file replacement during processing.
+type FileVersion struct {
+	Dev     uint64 `json:"dev"`
+	Ino     uint64 `json:"ino"`
+	Size    int64  `json:"size"`
+	MtimeNS int64  `json:"mtime_ns"`
+}
+
+// RunPipeline executes the full CTC forced alignment pipeline with checkpointing,
+// early mismatch detection, pause/cancellation support, and .transcribe v1 publishing.
+func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, int64, error) {
+	if cfg.ChunkSeconds < 10 || cfg.ChunkSeconds > 300 {
+		cfg.ChunkSeconds = 30
+	}
+	if err := verifyFileVersions(cfg.Audio.Paths(), cfg.RecordingVersion); err != nil {
+		return nil, 0, err
+	}
+
+	reportStage := func(stage string, dur int64) {
+		if cfg.Progress != nil {
+			cfg.Progress.OnStage(stage, dur)
+		}
+	}
+	reportProgress := func(saved, dur int64, speed *float64) {
+		if cfg.Progress != nil {
+			cfg.Progress.OnProgress(saved, dur, speed)
+		}
+	}
+
+	reportStage("preparing", 0)
+	book, err := epub.ReadBook(cfg.EPUBPath)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read epub: %w", err)
+	}
+	if cfg.EPUBSHA256 != "" && book.Digest != cfg.EPUBSHA256 {
+		return nil, 0, errors.New("EPUB changed since upload")
+	}
+
+	meta, err := audio.Describe(ctx, cfg.Audio)
+	if err != nil {
+		return nil, 0, fmt.Errorf("probe audio: %w", err)
+	}
+	if meta.DurationMS <= 0 {
+		return nil, 0, errors.New("recording contains no audio")
+	}
+
+	modelInfo := cfg.Engine.Info()
+	vocab := cfg.Engine.Vocab()
+	key := CheckpointKey{
+		ModelID:          modelInfo.ID,
+		ModelSHA256:      modelInfo.SHA256,
+		EPUBSHA256:       book.Digest,
+		AudioSHA256:      meta.AudioSHA256,
+		SampleRate:       modelInfo.SampleRate,
+		StrideSamples:    modelInfo.StrideSamples,
+		ChunkSeconds:     cfg.ChunkSeconds,
+		AlgorithmVersion: AlgorithmVersion,
+	}
+
+	manifest, err := LoadCheckpoint(cfg.EmissionsDir, key)
+	if err != nil {
+		return nil, 0, fmt.Errorf("load checkpoint: %w", err)
+	}
+	hasCheckpoint := manifest != nil && len(manifest.Chunks) > 0
+	if !hasCheckpoint {
+		// Remove any stale/incompatible emissions directory before starting fresh.
+		_ = os.RemoveAll(cfg.EmissionsDir)
+		manifest = &CheckpointManifest{Key: key}
+	}
+
+	// Early book-pair validation for recordings >= 10 minutes when starting fresh.
+	if meta.DurationMS >= 600_000 && !hasCheckpoint {
+		reportStage("checking", meta.DurationMS)
+		if err := checkPair(ctx, cfg.Audio, meta, book, cfg.Engine, cfg.Gate); err != nil {
+			return nil, meta.DurationMS, err
+		}
+	}
+
+	var startMS int64
+	if len(manifest.Chunks) > 0 {
+		startMS = manifest.Chunks[len(manifest.Chunks)-1].EndMS
+	}
+
+	reportStage("transcribing", meta.DurationMS)
+	reportProgress(startMS, meta.DurationMS, nil)
+
+	runStarted := time.Now()
+	if startMS < meta.DurationMS {
+		err = audio.DecodeChunks(ctx, cfg.Audio, startMS, cfg.ChunkSeconds, meta.Chapters, func(ch audio.Chunk) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if cfg.Gate != nil {
+				if err := cfg.Gate.Wait(ctx); err != nil {
+					return err
+				}
+			}
+
+			em, err := cfg.Engine.EmitPCM16(ch.PCM, ch.StartMS, ch.EndMS)
+			if err != nil {
+				return fmt.Errorf("emit chunk [%d,%d): %w", ch.StartMS, ch.EndMS, err)
+			}
+
+			idx := len(manifest.Chunks)
+			fileName := ChunkFilename(idx)
+			if err := os.MkdirAll(cfg.EmissionsDir, 0o700); err != nil {
+				return err
+			}
+			if err := ctc.WriteEmissions(filepath.Join(cfg.EmissionsDir, fileName), em); err != nil {
+				return fmt.Errorf("save emission chunk %d: %w", idx, err)
+			}
+
+			greedyWords := ctc.GreedyDecodeWords(em, vocab, 5)
+			manifest.Chunks = append(manifest.Chunks, ChunkMeta{
+				Index:   idx,
+				StartMS: ch.StartMS,
+				EndMS:   ch.EndMS,
+				File:    fileName,
+				Words:   greedyWords,
+			})
+			if err := SaveCheckpoint(cfg.EmissionsDir, manifest); err != nil {
+				return fmt.Errorf("save checkpoint: %w", err)
+			}
+
+			elapsed := time.Since(runStarted).Seconds()
+			var speed *float64
+			if elapsed > 0.05 && ch.EndMS > startMS {
+				s := float64(ch.EndMS-startMS) / 1000.0 / elapsed
+				speed = &s
+			}
+			reportProgress(ch.EndMS, meta.DurationMS, speed)
+			return nil
+		})
+		if err != nil {
+			return nil, meta.DurationMS, err
+		}
+	}
+
+	if ctx.Err() != nil {
+		return nil, meta.DurationMS, ctx.Err()
+	}
+	if len(manifest.Chunks) == 0 {
+		return nil, meta.DurationMS, errors.New("recording contains no audio")
+	}
+
+	reportStage("aligning", meta.DurationMS)
+	emissions := make([]*ctc.Emissions, 0, len(manifest.Chunks))
+	chunkLines := make([]transcript.ChunkLine, 0, len(manifest.Chunks))
+	for _, cm := range manifest.Chunks {
+		em, err := ctc.ReadEmissions(filepath.Join(cfg.EmissionsDir, cm.File))
+		if err != nil {
+			return nil, meta.DurationMS, fmt.Errorf("read emission chunk %d: %w", cm.Index, err)
+		}
+		emissions = append(emissions, em)
+		chunkLines = append(chunkLines, transcript.ChunkLine{
+			StartMS: cm.StartMS,
+			EndMS:   cm.EndMS,
+			Engine:  modelInfo.ID,
+			Words:   cm.Words,
+		})
+	}
+
+	res, err := alignment.AlignBook(book, emissions, vocab, meta.DurationMS)
+	if err != nil {
+		if errors.Is(err, alignment.ErrMismatch) {
+			_ = os.RemoveAll(cfg.EmissionsDir)
+		}
+		return nil, meta.DurationMS, err
+	}
+
+	if err := verifyFileVersions(cfg.Audio.Paths(), cfg.RecordingVersion); err != nil {
+		return nil, meta.DurationMS, err
+	}
+
+	hdr := transcript.Header{
+		AudioSHA256:  meta.AudioSHA256,
+		Chapters:     meta.Chapters,
+		DurationMS:   meta.DurationMS,
+		EPUBSHA256:   book.Digest,
+		Language:     cfg.Language,
+		Engines:      []string{modelInfo.ID},
+		ChunkSeconds: cfg.ChunkSeconds,
+		Alignment:    &res.Summary,
+	}
+	if err := transcript.Publish(hdr, chunkLines, res.Passages, cfg.OutputPath); err != nil {
+		return nil, meta.DurationMS, fmt.Errorf("publish transcript: %w", err)
+	}
+
+	// Clean up intermediate emission chunks after publishing the final transcript.
+	_ = os.RemoveAll(cfg.EmissionsDir)
+
+	return &res.Summary, meta.DurationMS, nil
+}
+
+func checkPair(ctx context.Context, src audio.Source, meta audio.Metadata, book *epub.Book, engine EmissionEngine, gate *CPUGate) error {
+	idx := alignment.BuildNGramIndex(book.NormText, 0)
+	for _, pct := range []int64{50, 20, 80} {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if gate != nil {
+			if err := gate.Wait(ctx); err != nil {
+				return err
+			}
+		}
+		startMS := meta.DurationMS * pct / 100
+		win, err := audio.DecodeWindow(ctx, src, startMS, 30_000, meta.Chapters)
+		if err != nil || len(win.PCM) == 0 {
+			continue
+		}
+		em, err := engine.EmitPCM16(win.PCM, win.StartMS, win.EndMS)
+		if err != nil {
+			continue
+		}
+		greedy := ctc.GreedyDecodeString(em, engine.Vocab())
+		if alignment.CheckSample(idx, greedy) {
+			return nil
+		}
+	}
+	return &alignment.MismatchError{
+		Reason: "EPUB/audio mismatch: no reliable shared phrases in three audio samples",
+	}
+}

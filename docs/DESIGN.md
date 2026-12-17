@@ -1,85 +1,102 @@
 # Design
 
-## How matching works
+## Architecture
 
-Use the same language and edition. For recordings of at least ten minutes,
-the tool checks up to three short samples from the interior of the book
-before starting a full transcription. At least one sample must contain
-three five-word sequences unique in the book. Resuming a checkpoint skips
-this initial check.
+`liseur-transcribe` v2 is a native Go HTTP server (`net/http`) executing a
+single CTC forced alignment pipeline via ONNX Runtime (`yalue/onnxruntime_go`)
+and FFmpeg/ffprobe:
 
-The final pass follows distinctive phrases in reading order and matches
-individual words in the gaps. It ignores case, accents and punctuation.
-At least half the normalized tokens on **each** side must match in order.
-Uncertain passages are left out. A mismatch stops the job without publishing
-a transcript. Abridgements, translations, noisy recordings and books without
-word separators can fail these checks even if the titles match.
-
-After a successful match, the tool checks gaps of at least eight seconds
-between verified passages. If at least five EPUB tokens are missing, it
-retries chunks overlapping the gap by at least five seconds. Hybrid runs
-use the other engine. Whisper retries use the requested language or the
-EPUB language when available. Single-engine runs retry only when Whisper
-can switch from automatic detection to the EPUB language.
-
-Each chunk gets at most one retry per pass. A replacement must match more
-distinctive phrases in the gap. The revised alignment must add passages,
-keep every previous passage and maintain the overall text match rate.
-If you stop during this step, resuming repeats the retry pass from the
-original checkpoint.
-
-The reader follows the EPUB spine, skipping missing and non-linear entries.
-It resolves standard XHTML entities locally and falls back to HTML parsing
-for malformed chapters. If the container is missing or broken, the reader
-can recover the reading order from a single OPF file. It limits individual
-documents to 8 MiB, total text input to 32 MiB and the book to 600,000 tokens.
-
-## File format v1
-
-Each line is an independent JSON object. The first is a header with
-`format` set to `liseur-transcribe`, integer `version`, `audio_sha256` for
-the original recording, `epub_sha256` for the exact EPUB bytes,
-container `duration_ms`, `chapters` (title and start/end
-milliseconds), requested `language` or null, `engines` and `chunk_seconds`.
-The header also includes `alignment` with the number of `passages`, the
-fractions of tokens matched on each side (`matched_text`, `matched_speech`)
-and the fraction of book tokens within accepted passages (`passage_coverage`).
-These measure coverage, not timing accuracy.
-
-For a recording submitted as tracks, each track is a chapter. Its start
-is the sum of the preceding durations in milliseconds. Decoding trims or
-pads encoder delay at each boundary so it cannot accumulate. The audio
-digest is SHA-256 over the ordered concatenation of the raw 32-byte
-SHA-256 digests of the individual tracks.
-
-Each following line describes a decoded chunk, including silence.
-
-```json
-{"start_ms":0,"end_ms":30000,"engine":"parakeet-tdt-0.6b-v3-int8","words":[{"text":"Bonjour.","start_ms":320,"end_ms":800,"confidence":0.987}],"passages":[]}
+```
+EPUB extraction (HTML5 + NFC + UTF-16 offsets)
+  → Model text normalisation (NFKD, ligatures, lowercase [a-z'])
+  → Incremental FFmpeg PCM decoding (16 kHz mono s16le)
+  → ONNX Runtime CTC acoustic emissions (saved in bounded on-disk chunks)
+  → Greedy CTC decoding + unique n-gram anchor discovery + piecewise RANSAC
+  → Bounded-region CTC Viterbi forced alignment (~2,000 norm chars/region)
+  → Word & passage timestamp assembly (canonical EPUB quotes, UTF-16 offsets)
+  → Independent quality & mismatch validation
+  → Atomic .transcribe v1 JSON Lines output
 ```
 
-A passage belongs to the chunk containing its start and can end in a later
-chunk. It includes the EPUB archive path `href`, exact normalized quote
-`text`, `start_offset` and `end_offset` in UTF-16 code units within that chapter,
-`start_ms`, `end_ms`, and `match` (matched tokens divided by the longer span).
-Chapter text uses NFC, collapses whitespace within blocks and separates
-blocks with a newline. Hidden elements and explicit EPUB notes are skipped.
-The output contains book text and should be kept private.
+## Production CTC Model Specification
 
-A passage may include a nested `words` array. Each entry is
-`[start_offset, end_offset, start_ms, end_ms]` on the same chapter and
-recording axes. Only complete printed words matched to a single speech
-stamp are emitted. Gaps carry no word highlight. Chunk-level words remain
-the raw recognition output.
+| Field | Value |
+| --- | --- |
+| Source | `onnx-community/mms-300m-1130-forced-aligner-ONNX` (`main`, `onnx/model.onnx`) |
+| Upstream | Meta MMS forced aligner (`MahmoudAshraf/mms-300m-1130-forced-aligner`) |
+| Licence | CC-BY-NC-4.0 |
+| Precision | float32 (1.26 GB) |
+| SHA-256 (`model.onnx`) | `429e5d05c62acc8a9264db874a1b131e359fc626e40c253ac7b1fe52b11149b4` |
+| Input sample rate | 16,000 Hz mono PCM |
+| Preprocessing | Scale int16 to `[-1, 1]`, then zero-mean unit-variance normalisation `(x - mean) / sqrt(var + 1e-7)` |
+| Input tensor | `input_values`, `float32`, shape `[1, num_samples]` (min 400 samples) |
+| Output tensor | `logits`, `float32`, shape `[1, num_frames, 31]` (log-softmax applied in Go) |
+| Frame geometry | Conv stride `5×2×2×2×2×2×2 = 320` samples = **20.00 ms/frame** |
+| Blank token ID | `0` (`<blank>`) |
+| Vocabulary | 31 tokens: `<blank>=0`, `<pad>=1`, `</s>=2`, `<unk>=3`, `a-z`, `'` |
 
-All time intervals are absolute milliseconds, start inclusive and end exclusive.
-The final decoded time can differ slightly from the container duration.
-Words are whitespace-delimited with attached punctuation. Timing is estimated.
-An optional `estimated_end: true` flags a repaired zero-length or overlapping
-interval. Confidence is a model-specific score from zero to one. Avoid
-comparing scores across engines.
+## Alignment Pipeline
 
-```sh
-jq -r '.words[]?.text' Book.transcribe | paste -sd ' '
-jq -c '.passages[]?' Book.transcribe | head
-```
+### 1. EPUB extraction & dual representation (`internal/epub`)
+
+- Follows OPF spine order, skipping non-linear entries and non-HTML resources.
+- Extracts canonical chapter text using `golang.org/x/net/html` + NFC
+  normalisation, skipping `<head>`, `<script>`, `<style>`, `<template>`,
+  `hidden`, `aria-hidden="true"`, and `epub:type` notes (`footnote`,
+  `endnote`, `noteref`) — matching `liseur-sync`'s `alignmentText` verbatim.
+- Splits canonical text into passages and printed words with exact **UTF-16
+  code unit offsets**.
+- Maintains a parallel model-normalised character stream (`NormChars`) with a
+  reversible character-to-word-to-passage mapping. Displayed quotes are always
+  extracted from the canonical EPUB text.
+
+### 2. Incremental audio decoding & emissions (`internal/audio`, `internal/ctc`)
+
+- Supports single `.m4b` files and ordered `.mp3`/`.ogg`/`.opus` tracks (up to
+  1,000).
+- Decodes incrementally via FFmpeg to 16 kHz mono `s16le` PCM in bounded
+  chunks (default 30s), trimming/padding per track so encoder delay never
+  accumulates across tracks.
+- Multi-track `audio_sha256` is the SHA-256 of the ordered concatenation of
+  the raw 32-byte SHA-256 digests of each track.
+- Each emission chunk is written atomically to `<job-dir>/emissions/chunk-NNNNNN.ltem`
+  with a validated `manifest.json` checkpoint keyed by model ID, model SHA-256,
+  EPUB SHA-256, audio SHA-256, sample rate, stride, chunk size, and algorithm
+  version.
+
+### 3. Coarse localisation, anchors & Viterbi (`internal/alignment`)
+
+- Lightweight greedy CTC decoding runs directly on the saved emissions (no
+  second ASR engine).
+- Globally unique character n-grams (5/6/8-grams depending on book length) are
+  matched between greedy output and `Book.NormText`.
+- Longest Increasing Subsequence (LIS) enforces monotonic reading order, and
+  deterministic piecewise RANSAC rejects outliers while tolerating tempo
+  changes, intros/outros, and skipped passages.
+- Reliable anchors partition the book into bounded alignment regions (~2,000
+  normalised characters).
+- Native Go CTC Viterbi aligns each region in log-space with interleaved
+  blank/label states, stay/advance/skip-blank transitions (prohibiting skip
+  across repeated characters), rolling score buffers, and compact 1-byte
+  backtracking (automatically switching to banded DP if a region is large).
+
+### 4. Quality & mismatch detection
+
+- Recordings ≥ 10 minutes run an early 3-sample interior check (50%, 20%, 80%)
+  before full emission generation.
+- Every candidate passage is independently checked against greedy decoding
+  LCS similarity (`>= 0.35`) and combined word/greedy match (`>= 0.55`).
+  Unmatched regions are left as gaps rather than fabricated.
+- Books with `< 35%` text or speech coverage are rejected as `mismatch`
+  (HTTP 422, `error_code: "book_mismatch"`).
+
+## File format v1 (`internal/transcript`)
+
+Preserves `.transcribe` v1 JSON Lines compatibility with
+`liseur-sync/internal/audiomap/transcript.go`:
+- Line 1: header (`format: "liseur-transcribe"`, `version: 1`, `epub_sha256`,
+  `audio_sha256`, `duration_ms`, `chapters`, `language`, `engines`,
+  `chunk_seconds`, `alignment`).
+- Subsequent lines: contiguous chunk records (`start_ms`, `end_ms`, `engine`,
+  `words` from greedy CTC decoding, `passages` starting in `[start_ms, end_ms)`
+  with nested `[start_offset, end_offset, start_ms, end_ms]` word timings).

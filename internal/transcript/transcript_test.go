@@ -1,0 +1,85 @@
+package transcript
+
+import (
+	"bufio"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/chmouel/liseur-transcribe/internal/alignment"
+	"github.com/chmouel/liseur-transcribe/internal/audio"
+	"github.com/chmouel/liseur-transcribe/internal/ctc"
+)
+
+func TestPublishRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "book.transcribe")
+	lang := "fr"
+	hdr := Header{
+		AudioSHA256:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		EPUBSHA256:   "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+		DurationMS:   4000,
+		Chapters:     []audio.Chapter{{Title: "Ch 1", StartMS: 0, EndMS: 4000}},
+		Language:     &lang,
+		Engines:      []string{ctc.MMSModelID},
+		ChunkSeconds: 30,
+		Alignment: &alignment.Summary{
+			Passages:        1,
+			MatchedText:     1.0,
+			MatchedSpeech:   0.95,
+			PassageCoverage: 1.0,
+		},
+	}
+	chunks := []ChunkLine{
+		{StartMS: 0, EndMS: 2000, Engine: ctc.MMSModelID, Words: []ctc.GreedyWord{{Text: "bonjour", StartMS: 100, EndMS: 600, Confidence: 0.9}}},
+		{StartMS: 2000, EndMS: 4000, Engine: ctc.MMSModelID},
+	}
+	passages := []alignment.AlignedPassage{
+		{
+			Href:        "ch1.xhtml",
+			StartOffset: 0,
+			EndOffset:   8,
+			Text:        "Bonjour.",
+			StartMS:     100,
+			EndMS:       600,
+			Match:       0.98,
+			Words:       [][4]int64{{0, 8, 100, 600}},
+		},
+	}
+	if err := Publish(hdr, chunks, passages, outPath); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	gotHdr, err := ReadHeader(outPath)
+	if err != nil {
+		t.Fatalf("ReadHeader: %v", err)
+	}
+	if gotHdr.Format != "liseur-transcribe" || gotHdr.Version != 1 || gotHdr.Alignment.Passages != 1 {
+		t.Fatalf("unexpected header: %+v", gotHdr)
+	}
+
+	f, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	var lines []string
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines, want 3", len(lines))
+	}
+	var c0, c1 ChunkLine
+	if err := json.Unmarshal([]byte(lines[1]), &c0); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[2]), &c1); err != nil {
+		t.Fatal(err)
+	}
+	if len(c0.Passages) != 1 || len(c1.Passages) != 0 {
+		t.Fatalf("unexpected passage placement: c0=%d c1=%d", len(c0.Passages), len(c1.Passages))
+	}
+}

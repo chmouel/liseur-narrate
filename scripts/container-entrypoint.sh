@@ -1,9 +1,14 @@
 #!/bin/sh
-# The server refuses wildcard addresses, so publish on the container's own
-# private address and let -p forward to it.
 set -eu
-if [ "${1:-}" = "serve" ] && ! printf '%s\n' "$*" | grep -q -- "--bind"; then
-    ip=$(python3 -c 'import socket; print(socket.gethostbyname(socket.gethostname()))')
-    set -- "$@" --bind "$ip"
+
+MODEL_DIR="${LISEUR_MODEL_DIR:-${XDG_CACHE_HOME:-/data/cache}/liseur-transcribe/models/mms-fa}"
+
+if [ "${LISEUR_SETUP_MODEL:-1}" = "1" ] && [ ! -f "$MODEL_DIR/model.onnx" ]; then
+    LISEUR_MODEL_DIR="$MODEL_DIR" liseur-transcribe-setup model
 fi
+
+if [ "${1:-}" = "serve" ] && ! printf '%s\n' "$*" | grep -q -- "--bind"; then
+    set -- "$@" --bind 0.0.0.0
+fi
+
 exec liseur-transcribe "$@"

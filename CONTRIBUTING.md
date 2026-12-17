@@ -1,4 +1,11 @@
 # Contributing
 
-Run `uv run pytest`, `uv run ruff check .` and `shellcheck scripts/*.sh scripts/setup`.
-The tests use synthetic data and do not require model downloads.
+Run:
+
+```sh
+go vet ./...
+go test -race ./...
+shellcheck scripts/*.sh scripts/setup
+```
+
+Unit tests run without model downloads. Real-model integration tests run automatically when `model.onnx` and `vocab.json` are installed via `scripts/setup` (or `LISEUR_MODEL_DIR`) and `espeak-ng` + `ffmpeg` are available on `PATH`.
