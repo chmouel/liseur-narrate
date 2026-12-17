@@ -303,6 +303,11 @@ func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSH
 	m.jobs[id] = job
 	m.queue = append(m.queue, id)
 	m.notifyLocked()
+	source := "upload"
+	if local != nil {
+		source = "local"
+	}
+	slog.Info("job queued", "job", id, "source", source, "queue_depth", len(m.queue))
 	return m.snapshotLocked(job), nil
 }
 
@@ -709,6 +714,7 @@ func (m *Manager) runJob(ctx context.Context, job *Job) {
 		m.mu.Unlock()
 	})
 
+	slog.Info("job started", "job", job.ID)
 	prog := &jobProgress{mgr: m, job: job}
 	_, _, err := RunPipeline(ctx, PipelineConfig{
 		EPUBPath:         epubPath,
@@ -735,11 +741,13 @@ func (m *Manager) runJob(ctx context.Context, job *Job) {
 	if errors.Is(err, alignment.ErrMismatch) {
 		msg := err.Error()
 		job.Error = &msg
+		slog.Warn("job mismatch", "job", job.ID, "reason", msg)
 		_ = m.saveLocked(job, StateMismatch)
 		return
 	}
 	if errors.Is(err, context.Canceled) {
 		if job.State == StatePausing {
+			slog.Info("job paused", "job", job.ID, "saved_ms", job.SavedMS)
 			_ = m.saveLocked(job, StatePaused)
 		} else {
 			// Server shutting down: keep as running so next startup re-queues it.

@@ -187,6 +187,13 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 	reportProgress(startMS, meta.DurationMS, nil)
 
 	runStarted := time.Now()
+	nextMilestone := 25
+	if meta.DurationMS > 0 && startMS > 0 {
+		startPct := int(startMS * 100 / meta.DurationMS)
+		for nextMilestone <= startPct && nextMilestone < 100 {
+			nextMilestone += 25
+		}
+	}
 	if startMS < meta.DurationMS {
 		err = audio.DecodeChunks(ctx, cfg.Audio, startMS, cfg.ChunkSeconds, meta.Chapters, func(ch audio.Chunk) error {
 			if ctx.Err() != nil {
@@ -251,6 +258,14 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 				"speed_x", fmt.Sprintf("%.1f", speedVal),
 				"words", len(greedyWords),
 			)
+			for nextMilestone < 100 && int(pct) >= nextMilestone {
+				slog.Info("transcription progress",
+					"progress_pct", fmt.Sprintf("%d%%", nextMilestone),
+					"elapsed", time.Since(jobStarted).Round(time.Millisecond),
+					"speed_x", fmt.Sprintf("%.1f", speedVal),
+				)
+				nextMilestone += 25
+			}
 			reportProgress(ch.EndMS, meta.DurationMS, speed)
 			return nil
 		})
@@ -318,15 +333,12 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 	if totalElapsed > 0 {
 		totalSpeed = float64(meta.DurationMS) / 1000.0 / totalElapsed.Seconds()
 	}
-	slog.Debug("alignment complete",
-		"progress_pct", "100.0%",
+	slog.Info("job completed",
 		"duration_ms", meta.DurationMS,
 		"elapsed", totalElapsed.Round(time.Millisecond),
 		"speed_x", fmt.Sprintf("%.1f", totalSpeed),
 		"passages", res.Summary.Passages,
 		"passage_coverage", fmt.Sprintf("%.1f%%", res.Summary.PassageCoverage*100),
-		"matched_text", fmt.Sprintf("%.1f%%", res.Summary.MatchedText*100),
-		"matched_speech", fmt.Sprintf("%.1f%%", res.Summary.MatchedSpeech*100),
 	)
 
 	// Clean up intermediate emission chunks after publishing the final transcript.
