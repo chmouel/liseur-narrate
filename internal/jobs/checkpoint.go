@@ -9,7 +9,7 @@ import (
 	"github.com/chmouel/liseur-transcribe/internal/ctc"
 )
 
-const AlgorithmVersion = 2
+const AlgorithmVersion = 3
 
 // CheckpointKey identifies all inputs and model/algorithm settings that must match
 // before reusing on-disk emission chunks.

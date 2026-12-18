@@ -303,12 +303,18 @@ func decodeFile(ctx context.Context, filePath string, startMS int64, chunkSecond
 		return err
 	}
 	args := []string{"-nostdin", "-v", "error", "-xerror"}
+	var filters []string
+	if strings.EqualFold(filepath.Ext(abs), ".m4b") {
+		// AAC sample counts can drift from M4B playback timestamps over
+		// long recordings. Keep the PCM clock aligned before chunking.
+		filters = append(filters, "aresample=async=1:first_pts=0")
+	}
 	var trim []string
 	if remainingMS != nil {
 		// Decode from the track start so MP3 preroll/encoder delay does not drift.
+		filters = append(filters, "apad=pad_dur=1")
 		trim = []string{
 			"-ss", fmt.Sprintf("%.3f", float64(startMS)/1000.0),
-			"-af", "apad=pad_dur=1",
 			"-t", fmt.Sprintf("%.3f", float64(*remainingMS)/1000.0),
 		}
 	} else if startMS > 0 {
@@ -317,6 +323,9 @@ func decodeFile(ctx context.Context, filePath string, startMS int64, chunkSecond
 	args = append(args, "-threads", "2")
 	args = append(args, inputOptions(abs)...)
 	args = append(args, "-i", abs, "-map", "0:a:0")
+	if len(filters) > 0 {
+		args = append(args, "-af", strings.Join(filters, ","))
+	}
 	args = append(args, trim...)
 	args = append(args, "-ac", "1", "-ar", strconv.Itoa(SampleRate), "-f", "s16le", "-")
 

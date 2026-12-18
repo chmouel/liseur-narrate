@@ -9,6 +9,42 @@ import (
 	"testing"
 )
 
+func TestDecodeM4BFollowsPlaybackTimestamps(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
+	}
+
+	// Compress the timestamps so counting decoded AAC samples alone
+	// would run past the end of the recording by more than a second.
+	src := Source{Single: filepath.Join(t.TempDir(), "drift.m4b")}
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=14",
+		"-af", "asetpts=PTS*0.9", "-c:a", "aac", "-f", "mp4", src.Single).CombinedOutput(); err != nil {
+		t.Fatalf("generate M4B: %v: %s", err, out)
+	}
+	meta, err := Describe(t.Context(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, start := range []int64{0, 5000} {
+		end := start
+		err := DecodeChunks(t.Context(), src, start, 5, meta.Chapters, func(c Chunk) error {
+			if c.StartMS != end || c.EndMS <= end {
+				t.Fatalf("unexpected chunk [%d,%d) after %d", c.StartMS, c.EndMS, end)
+			}
+			end = c.EndMS
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if delta := end - meta.DurationMS; delta < -150 || delta > 150 {
+			t.Errorf("from %d ms: decoded end %d ms, playback end %d ms", start, end, meta.DurationMS)
+		}
+	}
+}
+
 func TestDescribeAndDecodeMultiTrack(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not installed")
