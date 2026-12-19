@@ -349,6 +349,7 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 
 func checkPair(ctx context.Context, src audio.Source, meta audio.Metadata, book *epub.Book, engine EmissionEngine, gate *CPUGate) error {
 	idx := alignment.BuildNGramIndex(book.NormText, 0)
+	var lastErr error
 	for _, pct := range []int64{50, 20, 80} {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -360,17 +361,34 @@ func checkPair(ctx context.Context, src audio.Source, meta audio.Metadata, book 
 		}
 		startMS := meta.DurationMS * pct / 100
 		win, err := audio.DecodeWindow(ctx, src, startMS, 30_000, meta.Chapters)
-		if err != nil || len(win.PCM) == 0 {
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		if len(win.PCM) == 0 {
 			continue
 		}
 		em, err := engine.EmitPCM16(win.PCM, win.StartMS, win.EndMS)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = err
 			continue
 		}
 		greedy := ctc.GreedyDecodeString(em, engine.Vocab())
 		if alignment.CheckSample(idx, greedy) {
 			return nil
 		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if lastErr != nil {
+		return lastErr
 	}
 	return &alignment.MismatchError{
 		Reason: "EPUB/audio mismatch: no reliable shared phrases in three audio samples",

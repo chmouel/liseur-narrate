@@ -83,3 +83,48 @@ func TestPublishRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected passage placement: c0=%d c1=%d", len(c0.Passages), len(c1.Passages))
 	}
 }
+
+func TestPublishAttachesTrailingPassagePastLastChunkEnd(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "trailing.transcribe")
+	hdr := Header{
+		AudioSHA256:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		EPUBSHA256:   "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+		DurationMS:   4050,
+		ChunkSeconds: 30,
+		Alignment:    &alignment.Summary{Passages: 2},
+	}
+	chunks := []ChunkLine{
+		{StartMS: 0, EndMS: 2000, Engine: "test"},
+		{StartMS: 2000, EndMS: 3980, Engine: "test"},
+	}
+	passages := []alignment.AlignedPassage{
+		{Href: "ch1.xhtml", StartOffset: 0, EndOffset: 6, Text: "Hello.", StartMS: 100, EndMS: 600, Match: 1.0},
+		// Starts right at/after last chunk EndMS (e.g. M4B decode ended slightly before meta.DurationMS).
+		{Href: "ch1.xhtml", StartOffset: 7, EndOffset: 11, Text: "End.", StartMS: 3980, EndMS: 4050, Match: 1.0},
+	}
+	if err := Publish(hdr, chunks, passages, outPath); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	f, err := os.Open(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	var lines []string
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines, want 3", len(lines))
+	}
+	var c1 ChunkLine
+	if err := json.Unmarshal([]byte(lines[2]), &c1); err != nil {
+		t.Fatal(err)
+	}
+	if len(c1.Passages) != 1 || c1.Passages[0].Text != "End." {
+		t.Fatalf("expected trailing passage attached to last chunk, got %+v", c1.Passages)
+	}
+}

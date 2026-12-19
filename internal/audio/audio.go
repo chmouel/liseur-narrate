@@ -108,6 +108,9 @@ func probe(ctx context.Context, filePath string) (*ffprobeOutput, error) {
 	)
 	out, err := exec.CommandContext(ctx, "ffprobe", args...).Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("ffprobe %s: %w", filepath.Base(abs), err)
 	}
 	var parsed ffprobeOutput
@@ -304,18 +307,26 @@ func decodeFile(ctx context.Context, filePath string, startMS int64, chunkSecond
 	}
 	args := []string{"-nostdin", "-v", "error", "-xerror"}
 	var filters []string
-	if strings.EqualFold(filepath.Ext(abs), ".m4b") {
+	isM4B := strings.EqualFold(filepath.Ext(abs), ".m4b")
+	if isM4B {
 		// Correct gradual AAC clock drift by stretching or compressing up to
 		// 1000 samples per second so hard corrections don't cut out speech.
 		filters = append(filters, "aresample=async=1000:first_pts=0")
 	}
 	var trim []string
 	if remainingMS != nil {
-		// Decode from the track start so MP3 preroll/encoder delay does not drift.
-		filters = append(filters, "apad=pad_dur=1")
-		trim = []string{
-			"-ss", fmt.Sprintf("%.3f", float64(startMS)/1000.0),
-			"-t", fmt.Sprintf("%.3f", float64(*remainingMS)/1000.0),
+		if isM4B {
+			if startMS > 0 {
+				args = append(args, "-ss", fmt.Sprintf("%.3f", float64(startMS)/1000.0))
+			}
+			trim = []string{"-t", fmt.Sprintf("%.3f", float64(*remainingMS)/1000.0)}
+		} else {
+			// Decode from the track start so MP3 preroll/encoder delay does not drift.
+			filters = append(filters, "apad=pad_dur=1")
+			trim = []string{
+				"-ss", fmt.Sprintf("%.3f", float64(startMS)/1000.0),
+				"-t", fmt.Sprintf("%.3f", float64(*remainingMS)/1000.0),
+			}
 		}
 	} else if startMS > 0 {
 		args = append(args, "-ss", fmt.Sprintf("%.3f", float64(startMS)/1000.0))
@@ -335,6 +346,9 @@ func decodeFile(ctx context.Context, filePath string, startMS int64, chunkSecond
 		return err
 	}
 	if err := cmd.Start(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("start ffmpeg: %w", err)
 	}
 	defer func() {
@@ -374,8 +388,14 @@ func decodeFile(ctx context.Context, filePath string, startMS int64, chunkSecond
 				break
 			}
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				return fmt.Errorf("read ffmpeg stdout: %w", err)
 			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if len(buf) == 0 {
 			break
@@ -400,7 +420,13 @@ func decodeFile(ctx context.Context, filePath string, startMS int64, chunkSecond
 	}
 
 	if err := cmd.Wait(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("ffmpeg decode failed: %w", err)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	return nil
 }

@@ -103,10 +103,14 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 	wordTimings := make([]wordTiming, len(book.Words))
 
 	for _, reg := range regions {
-		regEm := sliceEmissions(chunks, reg.StartMS, reg.EndMS)
-		if regEm == nil || regEm.Frames == 0 {
+		if reg.EndChar <= reg.StartChar || reg.EndMS <= reg.StartMS {
 			continue
 		}
+		sliced := sliceEmissions(chunks, reg.StartMS, reg.EndMS)
+		if sliced == nil || sliced.em.Frames == 0 {
+			continue
+		}
+		regEm := sliced.em
 		charCount := reg.EndChar - reg.StartChar
 		tokens := make([]int, 0, charCount+charCount/4)
 		charMap := make([]int, 0, charCount+charCount/4) // maps token pos -> book.NormChars index (-1 for space)
@@ -184,8 +188,8 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 			if a.count != (w.LastChar - w.FirstChar) {
 				continue
 			}
-			sMS := regEm.FrameStartMS(a.firstFrame)
-			eMS := regEm.FrameEndMS(a.lastFrame - 1)
+			sMS := sliced.frameStartsMS[a.firstFrame]
+			eMS := sliced.frameEndsMS[a.lastFrame-1]
 			if eMS <= sMS {
 				eMS = sMS + 1
 			}
@@ -216,8 +220,6 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 			continue
 		}
 		var pWords [][4]int64
-		alignedCount := 0
-		var pStartMS, pEndMS int64
 		var confSum float64
 		var lastWordEnd int64
 
@@ -226,14 +228,9 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 			if !wt.aligned {
 				continue
 			}
-			if alignedCount == 0 {
-				pStartMS = wt.startMS
-			}
-			// Enforce non-overlapping word intervals inside the passage.
-			sMS, eMS := wt.startMS, wt.endMS
-			if len(pWords) > 0 && sMS < lastWordEnd {
-				sMS = lastWordEnd
-			}
+			// Only count the part of each word inside the recording and after the previous word.
+			sMS := max(wt.startMS, lastWordEnd)
+			eMS := min(wt.endMS, audioDurationMS)
 			if eMS <= sMS {
 				continue
 			}
@@ -245,22 +242,14 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 				eMS,
 			})
 			lastWordEnd = eMS
-			pEndMS = eMS
 			confSum += wt.confidence
-			alignedCount++
 		}
 
-		if alignedCount == 0 || pEndMS <= pStartMS {
+		if len(pWords) == 0 {
 			continue
 		}
-		// Ensure passage timestamps are strictly non-overlapping and within recording bounds.
+		pStartMS, pEndMS := pWords[0][2], lastWordEnd
 		if len(passages) > 0 && pStartMS < lastEndMS {
-			continue
-		}
-		if pEndMS > audioDurationMS+1000 {
-			pEndMS = audioDurationMS
-		}
-		if pEndMS <= pStartMS {
 			continue
 		}
 		// Reject passages with huge internal silence gaps (> 5s between consecutive words).
@@ -270,10 +259,11 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 
 		// Independent quality check: compare greedy CTC decoded chars in [pStartMS, pEndMS]
 		// against the passage's normalized text using character-level LCS similarity.
-		greedySlice := greedyCharsInWindow(greedy, pStartMS-200, pEndMS+200)
+		margin := min(int64(200), max(int64(40), (pEndMS-pStartMS)/4))
+		greedySlice := greedyCharsInWindow(greedy, pStartMS-margin, pEndMS+margin)
 		passageNorm := passageNormText(book, p)
 		greedySim := charSimilarity(passageNorm, greedySlice)
-		wordCov := float64(alignedCount) / float64(totalWords)
+		wordCov := float64(len(pWords)) / float64(totalWords)
 
 		// Match score combines word coverage and independent greedy-decoding agreement.
 		// Never report raw acoustic probability as the textual match ratio.
@@ -285,14 +275,6 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 			matchScore = 1.0
 		}
 
-		// Trim any word whose end_ms exceeds clamped pEndMS.
-		validWords := pWords[:0]
-		for _, w := range pWords {
-			if w[2] >= pStartMS && w[3] <= pEndMS && w[3] > w[2] {
-				validWords = append(validWords, w)
-			}
-		}
-
 		passages = append(passages, AlignedPassage{
 			Href:        p.Href,
 			StartOffset: p.StartOffset,
@@ -301,10 +283,10 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 			StartMS:     pStartMS,
 			EndMS:       pEndMS,
 			Match:       math.Round(matchScore*10000) / 10000,
-			Words:       validWords,
+			Words:       pWords,
 		})
 		lastEndMS = pEndMS
-		matchedBookWords += alignedCount
+		matchedBookWords += len(pWords)
 		coveredBookWords += totalWords
 	}
 
@@ -342,12 +324,21 @@ func AlignBook(book *epub.Book, chunks []*ctc.Emissions, vocab *ctc.Vocab, audio
 	}, nil
 }
 
-// sliceEmissions extracts a contiguous Emissions view covering [startMS, endMS) from ordered chunks.
-func sliceEmissions(chunks []*ctc.Emissions, startMS, endMS int64) *ctc.Emissions {
+type slicedEmissions struct {
+	em            *ctc.Emissions
+	frameStartsMS []int64
+	frameEndsMS   []int64
+}
+
+// sliceEmissions extracts a contiguous Emissions view covering [startMS, endMS) from ordered chunks,
+// preserving per-frame timestamps from each originating chunk to avoid cross-chunk stride drift.
+func sliceEmissions(chunks []*ctc.Emissions, startMS, endMS int64) *slicedEmissions {
 	if len(chunks) == 0 || endMS <= startMS {
 		return nil
 	}
 	var data []float32
+	var frameStartsMS []int64
+	var frameEndsMS []int64
 	var actualStart int64 = -1
 	var actualEnd int64
 	sampleRate := chunks[0].SampleRate
@@ -355,7 +346,7 @@ func sliceEmissions(chunks []*ctc.Emissions, startMS, endMS int64) *ctc.Emission
 	vocab := chunks[0].Vocab
 	totalFrames := 0
 
-	for _, ch := range chunks {
+	for idx, ch := range chunks {
 		if ch.EndMS <= startMS || ch.StartMS >= endMS {
 			continue
 		}
@@ -370,28 +361,50 @@ func sliceEmissions(chunks []*ctc.Emissions, startMS, endMS int64) *ctc.Emission
 		}
 		f0 = max(0, min(f0, ch.Frames))
 		f1 = max(f0, min(f1, ch.Frames))
+		// Exclude trailing boundary frames whose start >= ch.EndMS when a
+		// contiguous/overlapping subsequent chunk follows, preventing duplicate
+		// boundary frames (e.g. QuartzNet's +1 trailing frame).
+		hasContiguousNext := idx+1 < len(chunks) && chunks[idx+1].StartMS <= ch.EndMS
+		if hasContiguousNext {
+			for f1 > f0 && ch.FrameStartMS(f1-1) >= ch.EndMS {
+				f1--
+			}
+		}
 		if f1 <= f0 {
 			continue
 		}
 		if actualStart < 0 {
 			actualStart = ch.FrameStartMS(f0)
 		}
-		actualEnd = ch.FrameEndMS(f1 - 1)
 		data = append(data, ch.Data[f0*vocab:f1*vocab]...)
+		for f := f0; f < f1; f++ {
+			fs := ch.FrameStartMS(f)
+			fe := ch.FrameEndMS(f)
+			if hasContiguousNext && fe > ch.EndMS && ch.EndMS > fs {
+				fe = ch.EndMS
+			}
+			frameStartsMS = append(frameStartsMS, fs)
+			frameEndsMS = append(frameEndsMS, fe)
+		}
+		actualEnd = frameEndsMS[len(frameEndsMS)-1]
 		totalFrames += f1 - f0
 	}
 
 	if totalFrames == 0 {
 		return nil
 	}
-	return &ctc.Emissions{
-		StartMS:       actualStart,
-		EndMS:         actualEnd,
-		SampleRate:    sampleRate,
-		StrideSamples: stride,
-		Frames:        totalFrames,
-		Vocab:         vocab,
-		Data:          data,
+	return &slicedEmissions{
+		em: &ctc.Emissions{
+			StartMS:       actualStart,
+			EndMS:         actualEnd,
+			SampleRate:    sampleRate,
+			StrideSamples: stride,
+			Frames:        totalFrames,
+			Vocab:         vocab,
+			Data:          data,
+		},
+		frameStartsMS: frameStartsMS,
+		frameEndsMS:   frameEndsMS,
 	}
 }
 

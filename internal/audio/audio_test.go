@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -60,19 +61,79 @@ func TestDecodeM4BPreservesToneDuringDriftCorrection(t *testing.T) {
 	}
 
 	// The tone plays at 99.920–99.975 seconds on the compressed timeline.
+	// Verify both bounded DecodeWindow (input seek) and full DecodeChunks from 0
+	// (continuous 100s drift compensation) preserve the tone.
+	countLoud := func(pcm []byte) int {
+		var loud int
+		for i := 0; i+1 < len(pcm); i += 2 {
+			sample := int16(binary.LittleEndian.Uint16(pcm[i:]))
+			if sample > 1000 || sample < -1000 {
+				loud++
+			}
+		}
+		return loud
+	}
+
 	chunk, err := DecodeWindow(t.Context(), src, 99920, 55, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var loud int
-	for i := 0; i < len(chunk.PCM); i += 2 {
-		sample := int16(binary.LittleEndian.Uint16(chunk.PCM[i:]))
-		if sample > 1000 || sample < -1000 {
-			loud++
+	if loud := countLoud(chunk.PCM); loud < 40*SampleRate/1000 {
+		t.Errorf("DecodeWindow: expected at least 40 ms of tone, got %d loud samples", loud)
+	}
+
+	var streamLoud int
+	err = DecodeChunks(t.Context(), src, 0, 30, nil, func(c Chunk) error {
+		if c.EndMS <= 99900 || c.StartMS >= 100000 {
+			return nil
+		}
+		lo := max(int64(99920), c.StartMS)
+		hi := min(int64(99975), c.EndMS)
+		if hi > lo {
+			b0 := int(lo-c.StartMS) * BytesPerMS
+			b1 := min(len(c.PCM), int(hi-c.StartMS)*BytesPerMS)
+			if b1 > b0 {
+				streamLoud += countLoud(c.PCM[b0:b1])
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if streamLoud < 40*SampleRate/1000 {
+		t.Errorf("DecodeChunks: expected at least 40 ms of tone after 100s drift, got %d loud samples", streamLoud)
+	}
+}
+
+func TestContextCancelReturnsContextCanceled(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
 		}
 	}
-	if loud < 40*SampleRate/1000 {
-		t.Errorf("expected at least 40 ms of tone, got %d loud samples", loud)
+
+	src := Source{Single: filepath.Join(t.TempDir(), "long.m4b")}
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=30",
+		"-c:a", "aac", "-f", "mp4", src.Single).CombinedOutput(); err != nil {
+		t.Fatalf("generate M4B: %v: %s", err, out)
+	}
+
+	// Pre-canceled context in Describe (probe) must return context.Canceled.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := Describe(canceledCtx, src); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Describe with canceled ctx: got %v, want context.Canceled", err)
+	}
+
+	// Canceling DecodeChunks mid-stream must return context.Canceled (not *exec.ExitError).
+	decodeCtx, cancelDecode := context.WithCancel(t.Context())
+	err := DecodeChunks(decodeCtx, src, 0, 5, nil, func(c Chunk) error {
+		cancelDecode()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("DecodeChunks after cancel: got %v, want context.Canceled", err)
 	}
 }
 

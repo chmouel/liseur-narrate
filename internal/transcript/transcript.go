@@ -72,8 +72,9 @@ func Publish(header Header, chunks []ChunkLine, passages []alignment.AlignedPass
 		if ch.Words == nil {
 			ch.Words = []ctc.GreedyWord{}
 		}
+		isLast := i == len(chunks)-1
 		var attached []alignment.AlignedPassage
-		for pIdx < len(passages) && passages[pIdx].StartMS < ch.EndMS {
+		for pIdx < len(passages) && (isLast || passages[pIdx].StartMS < ch.EndMS) {
 			p := passages[pIdx]
 			if p.StartMS >= ch.StartMS {
 				if p.Words == nil {

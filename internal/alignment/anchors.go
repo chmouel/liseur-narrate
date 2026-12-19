@@ -309,12 +309,39 @@ func BuildRegions(book *epub.Book, anchors []Anchor, audioDurationMS int64, targ
 	avgRate := estimateSpeakingRate(anchors)
 	const edgeMarginMS = int64(300)
 
+	// Both sides of an interior cut must use the same boundary. A word larger
+	// than a window cannot be aligned whole, so keep the anchor's position.
+	regionBoundary := func(c int) int {
+		start := snapToWordStart(book, c)
+		if snapToWordEnd(book, c)-start > targetChars {
+			return c
+		}
+		return start
+	}
+
 	var regions []Region
-	for _, seg := range segs {
+	for segIdx, seg := range segs {
 		a := seg.anchors
 		if len(a) == 0 {
 			continue
 		}
+		var prevSegEndChar int
+		var prevSegEndMS int64
+		hasPrevSeg := segIdx > 0 && len(regions) > 0
+		if hasPrevSeg {
+			prevSegEndChar = regions[len(regions)-1].EndChar
+			prevSegEndMS = regions[len(regions)-1].EndMS
+		}
+		hasNextSeg := segIdx+1 < len(segs) && len(segs[segIdx+1].anchors) > 0
+		nextSegStartChar := len(book.NormChars)
+		nextSegStartMS := audioDurationMS
+		if hasNextSeg {
+			nextA := segs[segIdx+1].anchors[0]
+			nextSegStartChar = regionBoundary(nextA.BookChar)
+			prefixMS := int64(math.Round(float64(nextA.BookChar-nextSegStartChar) / avgRate * 1000))
+			nextSegStartMS = min(audioDurationMS, max(0, nextA.TimeMS-prefixMS))
+		}
+
 		// Partition this continuous segment into ~targetChars sub-regions.
 		i := 0
 		for i < len(a) {
@@ -330,39 +357,127 @@ func BuildRegions(book *epub.Book, anchors []Anchor, audioDurationMS int64, targ
 			endMS := a[j].TimeMS + int64(math.Round(8.0/avgRate*1000.0))
 
 			if i == 0 {
-				// Extrapolate backward to cover passage/chapter start before first anchor.
-				leadChars := min(startChar, 300)
-				if startChar-leadChars > 0 {
-					// Snap to passage start if nearby.
-					leadChars = startChar - snapToPassageStart(book, startChar-leadChars)
+				// Extrapolate backward to cover passage/chapter start before first anchor,
+				// bounded by the previous segment so breaks don't steal/overlap audio.
+				minStartChar := 0
+				minStartMS := int64(0)
+				if hasPrevSeg {
+					minStartChar = prevSegEndChar
+					minStartMS = prevSegEndMS
 				}
-				leadMS := int64(math.Round(float64(leadChars)/avgRate*1000.0)) + edgeMarginMS
-				startChar = max(0, startChar-leadChars)
-				startMS = max(0, startMS-leadMS)
+				availLead := startChar - minStartChar
+				maxLeadChars := 300
+				if hasPrevSeg {
+					timeBudget := int(math.Floor(float64(max(0, startMS-minStartMS)) / 1000.0 * avgRate))
+					maxLeadChars = min(maxLeadChars, timeBudget)
+				}
+				if availLead > 0 && maxLeadChars > 0 {
+					leadChars := min(availLead, maxLeadChars)
+					cand := startChar - leadChars
+					if cand > minStartChar {
+						if snapped := snapToPassageStart(book, cand); snapped >= minStartChar && (!hasPrevSeg || startChar-snapped <= maxLeadChars) {
+							cand = snapped
+						} else if ws := snapToWordStart(book, cand); ws >= minStartChar && (!hasPrevSeg || startChar-ws <= maxLeadChars) {
+							cand = ws
+						} else if we := snapToWordEnd(book, cand); we <= snapToWordStart(book, startChar) && we >= minStartChar {
+							cand = we
+						} else {
+							cand = max(minStartChar, snapToWordStart(book, startChar))
+						}
+					}
+					if cand < minStartChar {
+						cand = minStartChar
+					}
+					leadChars = max(0, startChar-cand)
+					leadMS := int64(math.Round(float64(leadChars)/avgRate*1000.0)) + edgeMarginMS
+					startChar = cand
+					startMS = max(minStartMS, startMS-leadMS)
+				} else {
+					snapped := max(minStartChar, snapToWordStart(book, startChar))
+					leadChars := max(0, startChar-snapped)
+					leadMS := int64(math.Round(float64(leadChars)/avgRate*1000.0)) + edgeMarginMS
+					startChar = snapped
+					startMS = max(minStartMS, startMS-leadMS)
+				}
 			} else {
-				startChar = snapToWordStart(book, startChar)
-				startMS = max(0, startMS-edgeMarginMS)
+				snapped := regionBoundary(startChar)
+				leadChars := max(0, startChar-snapped)
+				leadMS := int64(math.Round(float64(leadChars)/avgRate*1000.0)) + edgeMarginMS
+				startChar = snapped
+				startMS = max(0, startMS-leadMS)
 			}
 
 			if j == len(a)-1 {
-				// Extrapolate forward to cover trailing text after last anchor.
-				remChars := len(book.NormChars) - endChar
-				trailChars := min(remChars, 300)
-				if endChar+trailChars < len(book.NormChars) {
-					trailChars = snapToPassageEnd(book, endChar+trailChars) - endChar
+				// Extrapolate forward to cover trailing text after last anchor,
+				// bounded by the next segment so breaks don't steal opening text/audio.
+				maxEndChar := nextSegStartChar
+				maxEndMS := nextSegStartMS
+				if endChar > maxEndChar {
+					if maxEndChar > startChar {
+						endChar = maxEndChar
+					} else {
+						endChar = min(len(book.NormChars), snapToWordEnd(book, a[j].BookChar+7))
+					}
 				}
-				trailMS := int64(math.Round(float64(trailChars)/avgRate*1000.0)) + edgeMarginMS
-				endChar = min(len(book.NormChars), endChar+trailChars)
-				endMS = min(audioDurationMS, endMS+trailMS)
+				remChars := maxEndChar - endChar
+				maxTrailChars := 300
+				if hasNextSeg {
+					timeBudget := int(math.Floor(float64(max(0, maxEndMS-endMS)) / 1000.0 * avgRate))
+					maxTrailChars = min(maxTrailChars, timeBudget)
+				}
+				if remChars > 0 && maxTrailChars > 0 {
+					trailChars := min(remChars, maxTrailChars)
+					cand := endChar + trailChars
+					if cand < maxEndChar {
+						if snapped := snapToPassageEnd(book, cand); snapped <= maxEndChar && (!hasNextSeg || snapped-endChar <= maxTrailChars) {
+							cand = snapped
+						} else if ws := snapToWordStart(book, cand); ws > endChar {
+							cand = ws
+						} else if we := snapToWordEnd(book, endChar-1); we <= maxEndChar && we > endChar {
+							cand = we
+						} else {
+							cand = endChar
+						}
+					}
+					if cand > maxEndChar {
+						cand = maxEndChar
+					}
+					trailChars = max(0, cand-endChar)
+					trailMS := int64(math.Round(float64(trailChars)/avgRate*1000.0)) + edgeMarginMS
+					endChar = cand
+					endMS = min(maxEndMS, endMS+trailMS)
+				} else {
+					if endChar < maxEndChar && endChar > 0 {
+						if we := snapToWordEnd(book, endChar-1); we <= maxEndChar && we > endChar {
+							endChar = we
+						}
+					}
+					endChar = min(len(book.NormChars), endChar)
+					endMS = min(maxEndMS, endMS+edgeMarginMS)
+				}
 			} else {
-				// Extend smoothly to the next anchor's word start.
-				nextChar := snapToWordStart(book, a[j+1].BookChar)
-				if nextChar > endChar {
-					endChar = nextChar
-				}
+				endChar = regionBoundary(a[j+1].BookChar)
 				endMS = min(audioDurationMS, a[j+1].TimeMS+edgeMarginMS)
 			}
 
+			// Sparse anchors and passage extrapolation can span many windows.
+			// Allow room for word snapping, but never exceed twice the target.
+			for (endChar-startChar)/2 >= targetChars && endMS > startMS {
+				cut := regionBoundary(startChar + targetChars)
+				cutMS := startMS + (endMS-startMS)*int64(cut-startChar)/int64(endChar-startChar)
+				first := i
+				for i <= j && a[i].BookChar < cut {
+					i++
+				}
+				regions = append(regions, Region{
+					StartMS:   startMS,
+					EndMS:     cutMS,
+					StartChar: startChar,
+					EndChar:   cut,
+					Anchors:   i - first,
+				})
+				startChar, startMS = cut, cutMS
+			}
 			if endChar > startChar && endMS > startMS {
 				regions = append(regions, Region{
 					StartMS:   startMS,
@@ -376,13 +491,26 @@ func BuildRegions(book *epub.Book, anchors []Anchor, audioDurationMS int64, targ
 		}
 	}
 
-	// Ensure regions are strictly non-overlapping in BookChar.
-	for k := 1; k < len(regions); k++ {
-		if regions[k].StartChar < regions[k-1].EndChar {
-			regions[k].StartChar = regions[k-1].EndChar
+	// Ensure regions are strictly non-overlapping in BookChar and drop degenerate regions.
+	filtered := regions[:0]
+	for _, r := range regions {
+		if len(filtered) > 0 {
+			prev := filtered[len(filtered)-1]
+			if r.StartChar < prev.EndChar {
+				r.StartChar = prev.EndChar
+				if r.StartMS < prev.EndMS {
+					targetStartMS := max(int64(0), prev.EndMS-edgeMarginMS)
+					if targetStartMS > r.StartMS && targetStartMS < r.EndMS {
+						r.StartMS = targetStartMS
+					}
+				}
+			}
+		}
+		if r.EndChar > r.StartChar && r.EndMS > r.StartMS {
+			filtered = append(filtered, r)
 		}
 	}
-	return regions
+	return filtered
 }
 
 func estimateSpeakingRate(anchors []Anchor) float64 {
@@ -410,6 +538,14 @@ func snapToWordStart(book *epub.Book, charIdx int) int {
 	}
 	wIdx := book.NormChars[charIdx].WordIdx
 	return book.Words[wIdx].FirstChar
+}
+
+func snapToWordEnd(book *epub.Book, charIdx int) int {
+	if charIdx <= 0 || charIdx >= len(book.NormChars) {
+		return max(0, min(charIdx, len(book.NormChars)))
+	}
+	wIdx := book.NormChars[charIdx].WordIdx
+	return book.Words[wIdx].LastChar
 }
 
 func snapToPassageStart(book *epub.Book, charIdx int) int {
