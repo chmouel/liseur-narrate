@@ -3,7 +3,7 @@ services:
     build: .
     image: ghcr.io/chmouel/liseur-transcribe:latest
     ports:
-      - "127.0.0.1:8765:8765"
+      - "${LISEUR_TRANSCRIBE_BIND:-127.0.0.1}:8765:8765"
     environment:
       LISEUR_ALLOW_DOWNLOAD: "1"
     volumes:

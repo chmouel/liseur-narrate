@@ -34,13 +34,35 @@ curl -fS \
 
 The server has no authentication or TLS. Run it only on a trusted network.
 
-## Container
+## Deploy with Docker Compose
+
+The easiest way to run it. You need Docker with the Compose plugin and nothing
+else: FFmpeg and ONNX Runtime are in the image.
 
 ```sh
+curl -fsSLO https://raw.githubusercontent.com/chmouel/liseur-transcribe/main/compose.yaml
 docker compose up -d
+curl http://127.0.0.1:8765/healthz   # should answer ok
 ```
 
-Or run directly:
+The first job for a language downloads its model (~76 MB) into the
+`transcribe-models` volume. Jobs and checkpoints live in `transcribe-data`, so
+a restart resumes where it stopped.
+
+### Use it from Liseur Sync
+
+- **Sync's own Compose setup** already includes this service. You don't need to
+  do anything.
+- **Another computer** (a faster desktop, say): start it with
+  `LISEUR_TRANSCRIBE_BIND=0.0.0.0 docker compose up -d`, then in Liseur Sync
+  open **Settings → Administration → Transcription**, enter
+  `http://that-computer:8765`, save and restart Sync. See the
+  [Liseur Sync guide](https://github.com/chmouel/liseur-sync/blob/main/docs/deployment.md#transcription-server).
+
+The server has no authentication or TLS. Bind it to `0.0.0.0` only on a network
+you trust.
+
+### Without Compose
 
 ```sh
 docker run --rm -p 127.0.0.1:8765:8765 \
