@@ -305,9 +305,9 @@ func decodeFile(ctx context.Context, filePath string, startMS int64, chunkSecond
 	args := []string{"-nostdin", "-v", "error", "-xerror"}
 	var filters []string
 	if strings.EqualFold(filepath.Ext(abs), ".m4b") {
-		// AAC sample counts can drift from M4B playback timestamps over
-		// long recordings. Keep the PCM clock aligned before chunking.
-		filters = append(filters, "aresample=async=1:first_pts=0")
+		// Correct gradual AAC clock drift by stretching or compressing up to
+		// 1000 samples per second so hard corrections don't cut out speech.
+		filters = append(filters, "aresample=async=1000:first_pts=0")
 	}
 	var trim []string
 	if remainingMS != nil {

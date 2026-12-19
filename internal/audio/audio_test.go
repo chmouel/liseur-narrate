@@ -3,6 +3,7 @@ package audio
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"os/exec"
 	"path/filepath"
@@ -42,6 +43,36 @@ func TestDecodeM4BFollowsPlaybackTimestamps(t *testing.T) {
 		if delta := end - meta.DurationMS; delta < -150 || delta > 150 {
 			t.Errorf("from %d ms: decoded end %d ms, playback end %d ms", start, end, meta.DurationMS)
 		}
+	}
+}
+
+func TestDecodeM4BPreservesToneDuringDriftCorrection(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+
+	// At 0.1% drift, FFmpeg's 100 ms hard correction would erase this tone.
+	src := Source{Single: filepath.Join(t.TempDir(), "tone.m4b")}
+	const tone = "aevalsrc='if(between(t,100.02,100.075),0.5*sin(2*PI*440*t),0)':s=44100:d=105"
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", tone,
+		"-af", "asetpts=PTS*0.999", "-c:a", "aac", "-f", "mp4", src.Single).CombinedOutput(); err != nil {
+		t.Fatalf("generate M4B: %v: %s", err, out)
+	}
+
+	// The tone plays at 99.920–99.975 seconds on the compressed timeline.
+	chunk, err := DecodeWindow(t.Context(), src, 99920, 55, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loud int
+	for i := 0; i < len(chunk.PCM); i += 2 {
+		sample := int16(binary.LittleEndian.Uint16(chunk.PCM[i:]))
+		if sample > 1000 || sample < -1000 {
+			loud++
+		}
+	}
+	if loud < 40*SampleRate/1000 {
+		t.Errorf("expected at least 40 ms of tone, got %d loud samples", loud)
 	}
 }
 
