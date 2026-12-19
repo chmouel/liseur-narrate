@@ -68,6 +68,7 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Mismatch' }
         '500': { $ref: '#/components/responses/Error' }
+        '507': { $ref: '#/components/responses/Error' }
   /jobs/local:
     post:
       operationId: createLocalJob
@@ -100,6 +101,7 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+        '507': { $ref: '#/components/responses/Error' }
   /jobs/{id}:
     delete:
       operationId: deleteJob
@@ -236,7 +238,7 @@ components:
             properties:
               error_code:
                 type: string
-                enum: [invalid_request, invalid_state, not_found, method_not_allowed, upload_too_large, internal_error, http_error]
+                enum: [invalid_request, invalid_state, not_found, method_not_allowed, upload_too_large, insufficient_storage, internal_error, http_error]
               error: { type: string }
   schemas:
     Job:

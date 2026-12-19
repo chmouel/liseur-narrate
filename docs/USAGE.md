@@ -56,3 +56,6 @@ Submitting the same book, recording, and language again while a matching job is
 queued, running, or paused returns that job instead of starting over. A paused
 match is resumed. Once a job has finished, failed, or mismatched, a new
 submission starts a fresh job.
+
+A new job is refused with `507 insufficient_storage` when accepting it would
+leave less than 1 GiB free on the data disk.

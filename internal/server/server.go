@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/chmouel/liseur-transcribe/internal/ctc"
@@ -28,6 +30,8 @@ var openAPISpec []byte
 const (
 	MaxUploadBytes int64 = 8 * 1024 * 1024 * 1024 // 8 GiB
 	MaxTracks            = 1000
+	// MinFreeBytes is kept free on the data disk for checkpoints and results.
+	MinFreeBytes int64 = 1024 * 1024 * 1024 // 1 GiB
 )
 
 type ctxKey int
@@ -48,6 +52,8 @@ func isUnixRequest(r *http.Request) bool {
 type Server struct {
 	mgr *jobs.Manager
 	mux *http.ServeMux
+
+	uploadMu sync.Mutex
 }
 
 // New creates a new HTTP API server backed by mgr.
@@ -142,10 +148,15 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.hasFreeSpace(max(r.ContentLength, 0)) {
+		writeInsufficientStorage(w)
+		return
+	}
+
 	id := jobs.NewHexID()
 	staging := filepath.Join(s.mgr.DataDir(), "upload-"+id)
 	if err := os.MkdirAll(staging, 0o700); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		writeStorageError(w, err)
 		return
 	}
 	cleanup := true
@@ -213,8 +224,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 
 		dst, err := os.OpenFile(filepath.Join(staging, outName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
-			_ = part.Close()
-			writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+			writeStorageError(w, err)
 			return
 		}
 
@@ -232,10 +242,9 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 					writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "Upload exceeds maximum size")
 					return
 				}
-				if _, werr := dst.Write(buf[:n]); werr != nil {
+				if werr := s.writeUploadChunk(dst, buf[:n]); werr != nil {
 					_ = dst.Close()
-					_ = part.Close()
-					writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+					writeStorageError(w, werr)
 					return
 				}
 				if field == "epub" {
@@ -255,7 +264,10 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		_ = dst.Close()
+		if err := dst.Close(); err != nil {
+			writeStorageError(w, err)
+			return
+		}
 		_ = part.Close()
 
 		if partBytes == 0 {
@@ -274,11 +286,15 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.hasFreeSpace(0) {
+		writeInsufficientStorage(w)
+		return
+	}
 	epubDigest := hex.EncodeToString(epubHasher.Sum(nil))
 	key := dedupKey(lang, epubDigest, hex.EncodeToString(audioHasher.Sum(nil)))
 	snap, err := s.mgr.Enqueue(id, staging, lang, epubDigest, key, nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		writeStorageError(w, err)
 		return
 	}
 	cleanup = false
@@ -370,10 +386,15 @@ func (s *Server) handleCreateLocal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.hasFreeSpace(0) {
+		writeInsufficientStorage(w)
+		return
+	}
+
 	id := jobs.NewHexID()
 	staging := filepath.Join(s.mgr.DataDir(), "upload-"+id)
 	if err := os.MkdirAll(staging, 0o700); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		writeStorageError(w, err)
 		return
 	}
 	local := &jobs.LocalInputs{
@@ -386,7 +407,7 @@ func (s *Server) handleCreateLocal(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.mgr.Enqueue(id, staging, lang, epubDigest, key, local)
 	if err != nil {
 		_ = os.RemoveAll(staging)
-		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+		writeStorageError(w, err)
 		return
 	}
 	writeJobResponse(w, http.StatusAccepted, snap)
@@ -604,6 +625,45 @@ func writeJobResponse(w http.ResponseWriter, status int, snap jobs.Snapshot) {
 		w.Header().Set("Retry-After", "2")
 	}
 	writeJSON(w, status, snap)
+}
+
+// freeBytes reports the space available to unprivileged users under dir.
+var freeBytes = func(dir string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Bavail) * int64(st.Bsize), nil
+}
+
+// hasFreeSpace reports whether the data disk can take need more bytes and
+// still keep MinFreeBytes free. An unknown free size never blocks a job.
+func (s *Server) hasFreeSpace(need int64) bool {
+	free, err := freeBytes(s.mgr.DataDir())
+	return err != nil || (free >= MinFreeBytes && free-MinFreeBytes >= need)
+}
+
+func (s *Server) writeUploadChunk(dst *os.File, data []byte) error {
+	// Another upload must see this write before checking its own space.
+	s.uploadMu.Lock()
+	defer s.uploadMu.Unlock()
+	if !s.hasFreeSpace(int64(len(data))) {
+		return syscall.ENOSPC
+	}
+	_, err := dst.Write(data)
+	return err
+}
+
+func writeStorageError(w http.ResponseWriter, err error) {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		writeInsufficientStorage(w)
+		return
+	}
+	writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
+}
+
+func writeInsufficientStorage(w http.ResponseWriter) {
+	writeError(w, http.StatusInsufficientStorage, "insufficient_storage", "Not enough free disk space on the server")
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {

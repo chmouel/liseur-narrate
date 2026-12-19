@@ -537,3 +537,115 @@ func TestDuplicateUploadReturnsActiveJob(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamedUploadSharesDiskReserve(t *testing.T) {
+	dir := t.TempDir()
+	srv := server.New(jobs.NewManager(jobs.Config{DataDir: dir}))
+	epub := makeTestEPUB(t, "en", "Hello.")
+	audio := bytes.Repeat([]byte("a"), 8192)
+	body, ct := makeMultipart(t, epub, "m4b", "book.m4b", [][]byte{audio})
+
+	// The disk has room for both books but only one recording.
+	restore := server.SetFreeBytesForTest(func(dir string) (int64, error) {
+		free := server.MinFreeBytes + int64(body.Len()+len(epub))
+		files, _ := filepath.Glob(filepath.Join(dir, "*", "book.*"))
+		for _, path := range files {
+			info, err := os.Stat(path)
+			if err != nil {
+				return 0, err
+			}
+			free -= info.Size()
+		}
+		return free, nil
+	})
+	defer restore()
+
+	reader, writer := io.Pipe()
+	stream := httptest.NewRequest("POST", "/jobs", reader)
+	stream.Header.Set("Content-Type", ct)
+	result := httptest.NewRecorder()
+	done := make(chan struct{})
+	defer func() {
+		_ = writer.Close()
+		<-done
+	}()
+	go func() {
+		defer close(done)
+		defer reader.Close()
+		srv.ServeHTTP(result, stream)
+	}()
+	split := bytes.Index(body.Bytes(), audio)
+	if _, err := writer.Write(body.Bytes()[:split]); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest("POST", "/jobs", bytes.NewReader(body.Bytes()))
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("concurrent upload failed: %d %s", rec.Code, rec.Body)
+	}
+	_, _ = writer.Write(body.Bytes()[split:])
+	_ = writer.Close()
+	<-done
+	if result.Code != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 during streaming, got %d %s", result.Code, result.Body)
+	}
+	if dirs, _ := filepath.Glob(filepath.Join(dir, "upload-*")); len(dirs) != 0 {
+		t.Fatalf("rejected upload left staging directories: %v", dirs)
+	}
+}
+
+func TestUploadRechecksReserveAfterLastWrite(t *testing.T) {
+	dir := t.TempDir()
+	srv := server.New(jobs.NewManager(jobs.Config{DataDir: dir}))
+	restore := server.SetFreeBytesForTest(func(dir string) (int64, error) {
+		files, _ := filepath.Glob(filepath.Join(dir, "upload-*", "book.m4b"))
+		for _, path := range files {
+			if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+				return server.MinFreeBytes - 1, nil
+			}
+		}
+		return server.MinFreeBytes * 2, nil
+	})
+	defer restore()
+
+	body, ct := makeMultipart(t, makeTestEPUB(t, "en", "Hello."), "m4b", "book.m4b", [][]byte{[]byte("audio")})
+	req := httptest.NewRequest("POST", "/jobs", body)
+	req.Header.Set("Content-Type", ct)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 after final write, got %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestUploadRejectedWhenDiskIsFull(t *testing.T) {
+	restore := server.SetFreeBytesForTest(func(string) (int64, error) { return server.MinFreeBytes, nil })
+	defer restore()
+
+	tmp := t.TempDir()
+	mgr := jobs.NewManager(jobs.Config{
+		DataDir: filepath.Join(tmp, "jobs"),
+		Engine:  &fakeEngine{vocab: ctc.DefaultEnglishVocab()},
+	})
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Stop()
+	ts := httptest.NewServer(server.New(mgr))
+	defer ts.Close()
+
+	body, ct := makeMultipart(t, makeTestEPUB(t, "en", "Hello."), "m4b", "book.m4b", [][]byte{[]byte("audio")})
+	resp, err := http.Post(ts.URL+"/jobs", ct, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errJSON map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&errJSON)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInsufficientStorage || errJSON["error_code"] != "insufficient_storage" {
+		t.Fatalf("expected 507 insufficient_storage, got %d %+v", resp.StatusCode, errJSON)
+	}
+}
