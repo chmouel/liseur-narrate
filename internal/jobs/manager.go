@@ -472,6 +472,10 @@ func (m *Manager) restore() error {
 			} else {
 				_ = m.saveLocked(job, StateQueued)
 			}
+		} else if job.State == StatePaused && job.ExpiresAt != nil {
+			// Older versions gave paused jobs an expiry.
+			job.ExpiresAt = nil
+			_ = writeJobFile(m.JobDir(job.ID), job)
 		}
 	}
 	return nil
@@ -502,7 +506,7 @@ func (m *Manager) saveLocked(job *Job, newState string) error {
 	if newState == StateQueued {
 		job.Error = nil
 	}
-	if IsActive(newState) {
+	if IsActive(newState) || newState == StatePaused {
 		job.ExpiresAt = nil
 	} else {
 		exp := now + m.cfg.Retention.Seconds()

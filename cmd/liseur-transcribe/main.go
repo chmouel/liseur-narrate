@@ -108,7 +108,7 @@ func runServe(args []string) error {
 	threads := fs.Int("threads", defaultThreads, "ONNX Runtime intra-op CPU threads")
 	chunkSeconds := fs.Int("chunk-seconds", 30, "Maximum audio chunk length (10..300)")
 	cpuLimit := fs.Int("cpu-limit", 90, "Pause chunk scheduling above system CPU busy percent (0 disables)")
-	retention := fs.Duration("retention", 24*time.Hour, "Retention duration for finished, paused, failed, and mismatched jobs")
+	retention := fs.Duration("retention", 24*time.Hour, "Retention duration for finished, failed, and mismatched jobs (paused jobs never expire)")
 	language := fs.String("language", "", "Default fallback language code (e.g. fr, en, it, es)")
 	allowDownload := fs.Bool("allow-download", envAllowDownload(), "Download missing language models on demand")
 	verbose := fs.Bool("verbose", false, "Log stage transitions, per-chunk progress/speed, and alignment summary")

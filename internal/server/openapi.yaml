@@ -251,7 +251,9 @@ components:
         updated_at: { type: [number, 'null'] }
         queued_at: { type: [number, 'null'] }
         started_at: { type: [number, 'null'] }
-        expires_at: { type: [number, 'null'] }
+        expires_at:
+          type: [number, 'null']
+          description: When a finished, failed, or mismatched job is deleted. Null while the job is active or paused.
         queue_position:
           type: [integer, 'null']
           minimum: 1

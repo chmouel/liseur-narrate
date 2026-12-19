@@ -32,7 +32,7 @@ Flags:
 - `--threads` (default half logical CPUs): ONNX Runtime intra-op CPU threads
 - `--chunk-seconds` (default `30`, range `10..300`): Maximum audio chunk length
 - `--cpu-limit` (default `90`, `0` disables): Pause chunk scheduling above system CPU busy percent
-- `--retention` (default `24h`): Retention duration for finished, paused, failed, and mismatched jobs
+- `--retention` (default `24h`): Retention duration for finished, failed, and mismatched jobs. Paused jobs never expire; resume or delete them yourself
 - `--language` (optional): Default fallback language code (e.g. `fr`, `en`, `it`, `es`)
 - `--allow-download` (default `true`, env `LISEUR_ALLOW_DOWNLOAD=0` disables): Download missing language models on demand
 - `-v`, `--verbose`: Log stage transitions, per-chunk progress/speed, and alignment summary to stderr

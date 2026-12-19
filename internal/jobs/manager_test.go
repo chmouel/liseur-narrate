@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -232,8 +233,25 @@ func TestPauseRestartAndResumeFromCheckpoint(t *testing.T) {
 	if pausedSnap.State != jobs.StatePaused || pausedSnap.SavedMS == 0 {
 		t.Fatalf("expected paused with saved_ms > 0, got %+v", pausedSnap)
 	}
+	if pausedSnap.ExpiresAt != nil {
+		t.Fatalf("paused job must not expire, got expires_at=%v", *pausedSnap.ExpiresAt)
+	}
 	callsBeforeRestart := eng.calls.Load()
 	mgr.Stop()
+
+	// Simulate a paused job.json written by an older version with a past expiry.
+	jobFile := filepath.Join(mgr.JobDir(snap.ID), "job.json")
+	raw, err := os.ReadFile(jobFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := strings.Replace(string(raw), `"expires_at":null`, `"expires_at":1`, 1)
+	if legacy == string(raw) {
+		t.Fatalf("job.json has no expires_at:null: %s", raw)
+	}
+	if err := os.WriteFile(jobFile, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	// Restart a fresh manager on the same dataDir: paused job must remain paused.
 	eng2 := &countingEngine{
@@ -255,6 +273,9 @@ func TestPauseRestartAndResumeFromCheckpoint(t *testing.T) {
 	restored, err := mgr2.Get(snap.ID)
 	if err != nil || restored.State != jobs.StatePaused {
 		t.Fatalf("expected restored paused job, got %+v err=%v", restored, err)
+	}
+	if restored.ExpiresAt != nil {
+		t.Fatalf("restored paused job kept expires_at=%v", *restored.ExpiresAt)
 	}
 	if _, err := mgr2.Resume(snap.ID); err != nil {
 		t.Fatalf("Resume: %v", err)
