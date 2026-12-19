@@ -51,3 +51,8 @@ Endpoints:
 - `POST /jobs/{id}/resume`
 - `GET /jobs/{id}/result` (optional `?wait=1`)
 - `DELETE /jobs/{id}`
+
+Submitting the same book, recording, and language again while a matching job is
+queued, running, or paused returns that job instead of starting over. A paused
+match is resumed. Once a job has finished, failed, or mismatched, a new
+submission starts a fresh job.

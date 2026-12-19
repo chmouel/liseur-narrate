@@ -70,6 +70,7 @@ type Job struct {
 	StartedAt  *float64           `json:"started_at"`
 	Alignment  *alignment.Summary `json:"alignment"`
 	Local      *LocalInputs       `json:"local,omitempty"`
+	DedupKey   string             `json:"dedup_key,omitempty"`
 }
 
 // Snapshot is the public JSON view of a Job matching openapi.yaml.
@@ -278,7 +279,19 @@ func (m *Manager) notifyLocked() {
 }
 
 // Enqueue promotes a prepared staging directory into a live queued job.
-func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSHA256 string, local *LocalInputs) (Snapshot, error) {
+// When dedupKey matches a queued, running, or paused job, the staging directory
+// is discarded and that job is returned instead (a paused one is resumed).
+func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSHA256, dedupKey string, local *LocalInputs) (Snapshot, error) {
+	m.mu.Lock()
+	if snap, ok, err := m.reuseDuplicateLocked(dedupKey); ok || err != nil {
+		m.mu.Unlock()
+		if ok {
+			_ = os.RemoveAll(stagingDir)
+		}
+		return snap, err
+	}
+	defer m.mu.Unlock()
+
 	now := float64(time.Now().UnixNano()) / 1e9
 	job := &Job{
 		ID:         id,
@@ -289,6 +302,7 @@ func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSH
 		QueuedAt:   &now,
 		State:      StateQueued,
 		Local:      local,
+		DedupKey:   dedupKey,
 	}
 	if err := writeJobFile(stagingDir, job); err != nil {
 		return Snapshot{}, err
@@ -298,8 +312,6 @@ func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSH
 		return Snapshot{}, err
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.jobs[id] = job
 	m.queue = append(m.queue, id)
 	m.notifyLocked()
@@ -309,6 +321,38 @@ func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSH
 	}
 	slog.Info("job queued", "job", id, "source", source, "queue_depth", len(m.queue))
 	return m.snapshotLocked(job), nil
+}
+
+// reuseDuplicateLocked returns the queued, running, or paused job matching
+// dedupKey, resuming it if paused.
+func (m *Manager) reuseDuplicateLocked(dedupKey string) (Snapshot, bool, error) {
+	if dedupKey == "" {
+		return Snapshot{}, false, nil
+	}
+	var match *Job
+	for _, existing := range m.jobs {
+		if existing.DedupKey != dedupKey {
+			continue
+		}
+		if existing.State == StateQueued || existing.State == StateRunning {
+			match = existing
+			break
+		}
+		// A replacement may already be queued if submitted during a pause.
+		if existing.State == StatePaused {
+			match = existing
+		}
+	}
+	if match == nil {
+		return Snapshot{}, false, nil
+	}
+	if match.State == StatePaused {
+		if err := m.resumeLocked(match); err != nil {
+			return Snapshot{}, false, err
+		}
+	}
+	slog.Info("duplicate job submission", "job", match.ID, "state", match.State)
+	return m.snapshotLocked(match), true, nil
 }
 
 // Get returns the current snapshot of job id.
@@ -359,10 +403,19 @@ func (m *Manager) Resume(id string) (Snapshot, error) {
 	if job.State != StatePaused && job.State != StateFailed {
 		return Snapshot{}, fmt.Errorf("%w: cannot resume a %s job", ErrInvalidState, job.State)
 	}
-	if err := m.saveLocked(job, StateQueued); err != nil {
+	if err := m.resumeLocked(job); err != nil {
 		return Snapshot{}, err
 	}
 	return m.snapshotLocked(job), nil
+}
+
+func (m *Manager) resumeLocked(job *Job) error {
+	next := *job
+	if err := m.saveLocked(&next, StateQueued); err != nil {
+		return err
+	}
+	*job = next
+	return nil
 }
 
 // Delete removes a finished, paused, failed, or mismatched job and its directory.
@@ -470,7 +523,9 @@ func (m *Manager) restore() error {
 			} else if job.State == StatePausing {
 				_ = m.saveLocked(job, StatePaused)
 			} else {
-				_ = m.saveLocked(job, StateQueued)
+				// Both queued and running records already persist the intent to run.
+				job.State = StateQueued
+				m.queue = append(m.queue, job.ID)
 			}
 		} else if job.State == StatePaused && job.ExpiresAt != nil {
 			// Older versions gave paused jobs an expiry.

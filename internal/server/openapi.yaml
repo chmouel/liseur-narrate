@@ -30,6 +30,10 @@ paths:
     post:
       operationId: createJob
       summary: Upload an EPUB and its recording for alignment
+      description: >-
+        Submitting the same book, recording, and language again while a matching job is
+        queued, running, or paused returns that job instead of creating a new one.
+        A paused match is resumed.
       parameters:
         - name: language
           in: query
@@ -68,6 +72,10 @@ paths:
     post:
       operationId: createLocalJob
       summary: Queue existing files over the Unix socket only
+      description: >-
+        Submitting the same book, recording, and language again while a matching job is
+        queued, running, or paused returns that job instead of creating a new one.
+        The EPUB and recording paths must match. A paused match is resumed.
       requestBody:
         required: true
         content:

@@ -434,3 +434,106 @@ func toStrings(v any) []string {
 	}
 	return out
 }
+
+func TestLocalSubmissionAfterEPUBMove(t *testing.T) {
+	dir := t.TempDir()
+	book := filepath.Join(dir, "book.epub")
+	audio := filepath.Join(dir, "book.m4b")
+	if err := os.WriteFile(book, makeTestEPUB(t, "en", "Hello."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(audio, []byte("audio"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := jobs.NewManager(jobs.Config{DataDir: dir})
+	srv := server.New(mgr)
+	submit := func(path string) string {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"epub": path, "m4b": audio})
+		req := httptest.NewRequestWithContext(server.WithUnixSocket(t.Context()), "POST", "/jobs/local", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("local submission failed: %d %s", rec.Code, rec.Body)
+		}
+		var snap jobs.Snapshot
+		if err := json.Unmarshal(rec.Body.Bytes(), &snap); err != nil {
+			t.Fatal(err)
+		}
+		return snap.ID
+	}
+	id := submit(book)
+	if _, err := mgr.Pause(id); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(dir, "moved.epub")
+	if err := os.Rename(book, moved); err != nil {
+		t.Fatal(err)
+	}
+	if submit(moved) == id {
+		t.Fatal("resumed a job pointing at the old EPUB path")
+	}
+}
+
+func TestDuplicateUploadReturnsActiveJob(t *testing.T) {
+	text := "The rain had stopped and the sky was clear."
+	epubBytes := makeTestEPUB(t, "en", text)
+	tmp := t.TempDir()
+	m4bBytes := makeTestAudio(t, filepath.Join(tmp, "book.m4b"), "3")
+
+	mgr := jobs.NewManager(jobs.Config{
+		DataDir:      filepath.Join(tmp, "jobs"),
+		ChunkSeconds: 30,
+		Engine: &fakeEngine{
+			vocab: ctc.DefaultEnglishVocab(),
+			text:  epub.NormalizeForModel(text),
+			delay: time.Second,
+		},
+	})
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Stop()
+	ts := httptest.NewServer(server.New(mgr))
+	defer ts.Close()
+
+	submit := func(lang string) jobs.Snapshot {
+		t.Helper()
+		body, ct := makeMultipart(t, epubBytes, "m4b", "book.m4b", [][]byte{m4bBytes})
+		resp, err := http.Post(ts.URL+"/jobs?language="+lang, ct, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var snap jobs.Snapshot
+		_ = json.NewDecoder(resp.Body).Decode(&snap)
+		if resp.StatusCode != 202 {
+			t.Fatalf("expected 202, got %d", resp.StatusCode)
+		}
+		return snap
+	}
+
+	first := submit("en")
+	if again := submit("en"); again.ID != first.ID {
+		t.Fatalf("duplicate upload created a new job: %s != %s", again.ID, first.ID)
+	}
+
+	other := submit("fr")
+	if other.ID == first.ID {
+		t.Fatal("different language must create a new job")
+	}
+	if _, err := mgr.Pause(other.ID); err != nil {
+		t.Fatal(err)
+	}
+	resumed := submit("fr")
+	if resumed.ID != other.ID || resumed.State != jobs.StateQueued {
+		t.Fatalf("expected paused job %s to be resumed, got %s %s", other.ID, resumed.ID, resumed.State)
+	}
+
+	entries, _ := os.ReadDir(mgr.DataDir())
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "upload-") {
+			t.Fatalf("duplicate left staging dir %s", e.Name())
+		}
+	}
+}

@@ -160,6 +160,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 	seenM4B := false
 	trackCount := 0
 	epubHasher := sha256.New()
+	audioHasher := sha256.New()
 	buf := make([]byte, 256*1024)
 
 	for {
@@ -217,6 +218,9 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if field != "epub" {
+			fmt.Fprintf(audioHasher, "%s\x00", outName)
+		}
 		var partBytes int64
 		for {
 			n, rerr := part.Read(buf)
@@ -236,6 +240,8 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 				}
 				if field == "epub" {
 					epubHasher.Write(buf[:n])
+				} else {
+					audioHasher.Write(buf[:n])
 				}
 				partBytes += int64(n)
 			}
@@ -268,7 +274,9 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap, err := s.mgr.Enqueue(id, staging, lang, hex.EncodeToString(epubHasher.Sum(nil)), nil)
+	epubDigest := hex.EncodeToString(epubHasher.Sum(nil))
+	key := dedupKey(lang, epubDigest, hex.EncodeToString(audioHasher.Sum(nil)))
+	snap, err := s.mgr.Enqueue(id, staging, lang, epubDigest, key, nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
 		return
@@ -374,7 +382,8 @@ func (s *Server) handleCreateLocal(w http.ResponseWriter, r *http.Request) {
 		Tracks:  req.Tracks,
 		Version: versions,
 	}
-	snap, err := s.mgr.Enqueue(id, staging, lang, epubDigest, local)
+	key := dedupKey(lang, epubDigest, local)
+	snap, err := s.mgr.Enqueue(id, staging, lang, epubDigest, key, local)
 	if err != nil {
 		_ = os.RemoveAll(staging)
 		writeError(w, http.StatusInternalServerError, "internal_error", "Internal server error")
@@ -560,6 +569,17 @@ func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, 
 		case <-ch:
 		}
 	}
+}
+
+// dedupKey identifies a submission by language, EPUB digest, and input files.
+func dedupKey(lang *string, epubSHA256 string, inputs any) string {
+	l := ""
+	if lang != nil {
+		l = *lang
+	}
+	data, _ := json.Marshal(inputs)
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s", l, epubSHA256, data))
+	return hex.EncodeToString(sum[:])
 }
 
 func (s *Server) parseLanguage(r *http.Request) (*string, error) {

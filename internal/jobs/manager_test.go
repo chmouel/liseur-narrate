@@ -204,7 +204,7 @@ func TestPauseRestartAndResumeFromCheckpoint(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(staging, "book.epub"), epubRaw, 0o600)
 	_ = os.WriteFile(filepath.Join(staging, "book.m4b"), m4bRaw, 0o600)
 
-	snap, err := mgr.Enqueue(id, staging, nil, "", nil)
+	snap, err := mgr.Enqueue(id, staging, nil, "", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
