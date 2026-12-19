@@ -43,6 +43,7 @@ Endpoints:
 
 - `GET /healthz`
 - `GET /openapi.yaml`
+- `POST /pair` (first caller gets the pairing token; later calls get `409 already_paired`)
 - `POST /jobs` (multipart fields: `epub` + `m4b`, or `epub` + repeated `tracks`; optional `?language=fr-FR&wait=1`)
 - `POST /jobs/local` (Unix socket only; JSON body `{"epub":"...","m4b":"..."}` or `{"epub":"...","tracks":[...]}`)
 - `GET /jobs/{id}`
@@ -51,6 +52,12 @@ Endpoints:
 - `POST /jobs/{id}/resume`
 - `GET /jobs/{id}/result` (optional `?wait=1`)
 - `DELETE /jobs/{id}`
+
+Once paired, TCP requests other than `/healthz`, `/openapi.yaml` and `/pair`
+need `Authorization: Bearer <token>`, or they get `401 unauthorized`. `/healthz`
+reports `"paired": true|false`. If `pairing-token` is unreadable, malformed,
+or a symbolic link, protected TCP requests are refused. To unpair, stop the
+server, delete `pairing-token` from the data directory, and restart.
 
 Submitting the same book, recording, and language again while a matching job is
 queued, running, or paused returns that job instead of starting over. A paused

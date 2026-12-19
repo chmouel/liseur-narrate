@@ -54,13 +54,17 @@ type Server struct {
 	mux *http.ServeMux
 
 	uploadMu sync.Mutex
+
+	tokenMu sync.Mutex
+	token   string
 }
 
 // New creates a new HTTP API server backed by mgr.
 func New(mgr *jobs.Manager) *Server {
 	s := &Server{
-		mgr: mgr,
-		mux: http.NewServeMux(),
+		mgr:   mgr,
+		mux:   http.NewServeMux(),
+		token: loadToken(mgr.DataDir()),
 	}
 	s.routes()
 	return s
@@ -69,6 +73,7 @@ func New(mgr *jobs.Manager) *Server {
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	s.mux.HandleFunc("GET /openapi.yaml", s.handleOpenAPI)
+	s.mux.HandleFunc("POST /pair", s.handlePair)
 	s.mux.HandleFunc("POST /jobs", s.handleCreateUpload)
 	s.mux.HandleFunc("POST /jobs/local", s.handleCreateLocal)
 	s.mux.HandleFunc("GET /jobs/{id}", s.handleStatus)
@@ -81,6 +86,11 @@ func (s *Server) routes() {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	if !s.authorized(r) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		writeError(w, http.StatusUnauthorized, "unauthorized", "Missing or wrong pairing token")
+		return
+	}
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -120,6 +130,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"queued":            queued,
 		"max_upload_bytes":  MaxUploadBytes,
 		"retention_seconds": s.mgr.RetentionSeconds(),
+		"paired":            s.currentToken() != "",
 	})
 }
 

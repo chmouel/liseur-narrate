@@ -649,3 +649,132 @@ func TestUploadRejectedWhenDiskIsFull(t *testing.T) {
 		t.Fatalf("expected 507 insufficient_storage, got %d %+v", resp.StatusCode, errJSON)
 	}
 }
+
+func TestInvalidPairingFileKeepsTCPClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, server.PairingFile)
+	if err := os.WriteFile(path, []byte("abcd"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(token string) {
+		t.Helper()
+		srv := server.New(jobs.NewManager(jobs.Config{DataDir: dir}))
+		req := httptest.NewRequest("GET", "/jobs/"+strings.Repeat("0", 32), nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("expected 401 with invalid pairing file, got %d", rec.Code)
+		}
+	}
+	check("abcd")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", path); err != nil {
+		t.Fatal(err)
+	}
+	check("")
+}
+
+func TestPairingLocksTCPClients(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := jobs.NewManager(jobs.Config{
+		DataDir: filepath.Join(tmp, "jobs"),
+		Engine:  &fakeEngine{vocab: ctc.DefaultEnglishVocab()},
+	})
+	if err := mgr.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Stop()
+	ts := httptest.NewServer(server.New(mgr))
+	defer ts.Close()
+
+	missing := "/jobs/" + strings.Repeat("0", 32)
+	do := func(method, path, token string) (int, map[string]any) {
+		t.Helper()
+		req, _ := http.NewRequest(method, ts.URL+path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	if code, h := do("GET", "/healthz", ""); code != 200 || h["paired"] != false {
+		t.Fatalf("expected unpaired health, got %d %+v", code, h)
+	}
+	if code, _ := do("GET", missing, ""); code != 404 {
+		t.Fatalf("unpaired server must stay open, got %d", code)
+	}
+
+	crossOrigin, _ := http.NewRequest("POST", ts.URL+"/pair", nil)
+	crossOrigin.Header.Set("Origin", "https://unrelated.example")
+	rejected, err := http.DefaultClient.Do(crossOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected.Body.Close()
+	if rejected.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin pairing, got %d", rejected.StatusCode)
+	}
+
+	code, out := do("POST", "/pair", "")
+	token, _ := out["token"].(string)
+	if code != 200 || len(token) != 64 {
+		t.Fatalf("expected a token, got status %d and length %d", code, len(token))
+	}
+	if code, _ := do("POST", "/pair", ""); code != 409 {
+		t.Fatalf("second pairing must be refused, got %d", code)
+	}
+	if code, _ := do("GET", missing, ""); code != 401 {
+		t.Fatalf("expected 401 without token, got %d", code)
+	}
+	if code, _ := do("GET", missing, "wrong"); code != 401 {
+		t.Fatalf("expected 401 with a wrong token, got %d", code)
+	}
+	if code, _ := do("GET", missing, token); code != 404 {
+		t.Fatalf("expected 404 with the token, got %d", code)
+	}
+	if code, h := do("GET", "/healthz", ""); code != 200 || h["paired"] != true {
+		t.Fatalf("expected paired health, got %d %+v", code, h)
+	}
+
+	// Unix socket requests never need the token.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", missing, nil).WithContext(server.WithUnixSocket(context.Background()))
+	server.New(mgr).ServeHTTP(rec, req)
+	if rec.Code != 404 {
+		t.Fatalf("unix socket request must bypass the token, got %d", rec.Code)
+	}
+
+	// The pairing survives a restart.
+	ts2 := httptest.NewServer(server.New(mgr))
+	defer ts2.Close()
+	resp, err := http.Get(ts2.URL + missing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("pairing lost after restart, got %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest("GET", ts2.URL+missing, nil)
+	req.Header.Set("Authorization", "bearer  "+token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Fatalf("expected original token to work after restart, got %d", resp.StatusCode)
+	}
+}

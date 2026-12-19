@@ -3,22 +3,48 @@ info:
   title: Liseur Transcribe
   version: 1.0.0
   description: |
-    Align an audiobook with its EPUB on a trusted network. No authentication.
-    Save the returned job ID. Anyone with the ID can access the job.
+    Align an audiobook with its EPUB on a trusted network. There is no TLS.
+
+    Pairing: until a client calls POST /pair, every request is allowed. The first
+    POST /pair returns a token; after that, TCP requests other than /healthz,
+    /openapi.yaml and /pair must send `Authorization: Bearer <token>`. Requests
+    over the Unix socket never need the token.
 servers:
   - url: /
-security: []
+security:
+  - {}
+  - pairingToken: []
 paths:
   /healthz:
     get:
       operationId: getHealth
+      security: []
       summary: Check worker availability and queue depth
       responses:
         '200': { $ref: '#/components/responses/Health' }
         '503': { $ref: '#/components/responses/Health' }
+  /pair:
+    post:
+      operationId: pair
+      summary: Get the pairing token (first caller only)
+      security: []
+      responses:
+        '200':
+          description: The token to send as a Bearer credential from now on.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token]
+                properties:
+                  token: { type: string }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/Error' }
   /openapi.yaml:
     get:
       operationId: getApiSpec
+      security: []
       summary: Download this API description
       responses:
         '200':
@@ -61,6 +87,7 @@ paths:
                 m4b: { type: string, format: binary }
                 epub: { type: string, format: binary }
       responses:
+        '401': { $ref: '#/components/responses/Error' }
         '202': { $ref: '#/components/responses/Status' }
         '200': { $ref: '#/components/responses/Transcript' }
         '400': { $ref: '#/components/responses/Error' }
@@ -107,6 +134,7 @@ paths:
       operationId: deleteJob
       summary: Remove a finished or paused job and its working files
       responses:
+        '401': { $ref: '#/components/responses/Error' }
         '204': { description: Deleted }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
@@ -116,6 +144,7 @@ paths:
       operationId: getJob
       summary: Get the latest job snapshot
       responses:
+        '401': { $ref: '#/components/responses/Error' }
         '200': { $ref: '#/components/responses/Status' }
         '404': { $ref: '#/components/responses/Error' }
   /jobs/{id}/events:
@@ -125,6 +154,7 @@ paths:
       operationId: streamJob
       summary: Stream the current job snapshot and subsequent changes
       responses:
+        '401': { $ref: '#/components/responses/Error' }
         '200':
           description: |
             Server-sent events. Each data field is a complete JSON Job.
@@ -141,6 +171,7 @@ paths:
       operationId: pauseJob
       summary: Pause queued work or drain in-flight chunks
       responses:
+        '401': { $ref: '#/components/responses/Error' }
         '202': { $ref: '#/components/responses/Status' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
@@ -151,6 +182,7 @@ paths:
       operationId: resumeJob
       summary: Queue a paused or failed job at the back of the queue
       responses:
+        '401': { $ref: '#/components/responses/Error' }
         '202': { $ref: '#/components/responses/Status' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
@@ -163,11 +195,17 @@ paths:
       parameters:
         - $ref: '#/components/parameters/Wait'
       responses:
+        '401': { $ref: '#/components/responses/Error' }
         '200': { $ref: '#/components/responses/Transcript' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Unavailable' }
         '422': { $ref: '#/components/responses/Mismatch' }
 components:
+  securitySchemes:
+    pairingToken:
+      type: http
+      scheme: bearer
+      description: Token from POST /pair. Missing or wrong tokens get 401 unauthorized once paired.
   parameters:
     JobId:
       name: id
@@ -186,7 +224,7 @@ components:
         application/json:
           schema:
             type: object
-            required: [service, api_version, instance_id, transfers, status, busy, queued, max_upload_bytes, retention_seconds]
+            required: [service, api_version, instance_id, transfers, status, busy, queued, max_upload_bytes, retention_seconds, paired]
             properties:
               service: { type: string, const: liseur-transcribe }
               api_version: { type: integer, const: 1 }
@@ -197,6 +235,9 @@ components:
               queued: { type: integer, minimum: 0 }
               max_upload_bytes: { type: integer, format: int64 }
               retention_seconds: { type: integer }
+              paired:
+                type: boolean
+                description: True once a client has paired. TCP requests then need the token.
     Status:
       description: Job snapshot. Poll active jobs at the suggested interval.
       headers:
@@ -238,7 +279,7 @@ components:
             properties:
               error_code:
                 type: string
-                enum: [invalid_request, invalid_state, not_found, method_not_allowed, upload_too_large, insufficient_storage, internal_error, http_error]
+                enum: [invalid_request, invalid_state, not_found, method_not_allowed, upload_too_large, insufficient_storage, unauthorized, already_paired, internal_error, http_error]
               error: { type: string }
   schemas:
     Job:

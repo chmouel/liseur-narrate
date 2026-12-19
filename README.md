@@ -32,7 +32,8 @@ curl -fS \
   -o Book.transcribe
 ```
 
-The server has no authentication or TLS. Run it only on a trusted network.
+The server has no TLS. Run it only on a trusted network. See
+[Pairing](#pairing) for how it locks itself to one client.
 
 ## Deploy with Docker Compose
 
@@ -59,8 +60,21 @@ a restart resumes where it stopped.
   `http://that-computer:8765`, save and restart Sync. See the
   [Liseur Sync guide](https://github.com/chmouel/liseur-sync/blob/main/docs/deployment.md#transcription-server).
 
-The server has no authentication or TLS. Bind it to `0.0.0.0` only on a network
-you trust.
+The server has no TLS. Bind it to `0.0.0.0` only on a network you trust.
+
+### Pairing
+
+Liseur Sync pairs with the server on its own the first time it connects: it
+asks for a secret token, saves it, and sends it with every request. From then
+on the server refuses other clients over TCP. You don't need to set anything
+up.
+
+Until something pairs, the server stays open as before, so plain `curl` keeps
+working. Requests over the Unix socket never need the token.
+
+To pair with a different client, stop the server, delete the `pairing-token`
+file from the jobs folder (`/data/liseur-transcribe/jobs/` in Docker,
+`~/.local/share/liseur-transcribe/jobs/` otherwise) and start it again.
 
 ### Without Compose
 
