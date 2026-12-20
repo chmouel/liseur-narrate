@@ -38,6 +38,7 @@ const testOPF = `<?xml version="1.0" encoding="UTF-8"?>
 type fixture struct {
 	version, layout, mediaOverlay, itemrefProps string
 	encrypted, signed, noModified, prefixed     bool
+	dirEntries                                  bool // calibre-style deflated directory entries
 	audio                                       string // "" (mp3 + vorbis tracks), "m4b" or "opus"
 }
 
@@ -57,6 +58,20 @@ func writeEPUB(t *testing.T, p string, fx fixture) {
 		}
 	}
 	add("mimetype", "application/epub+zip", zip.Store)
+	if fx.dirEntries {
+		// zip.Writer refuses payload for directory names, so these are
+		// renamed to META-INF/ and OEBPS/ in the finished bytes below.
+		for _, dir := range []string{"META-INF\x00", "OEBPS\x00"} {
+			// An empty deflate stream, as calibre writes for directories.
+			w, err := zw.CreateRaw(&zip.FileHeader{Name: dir, Method: zip.Deflate, CompressedSize64: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte{3, 0}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	add("META-INF/container.xml", `<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`, zip.Deflate)
 	if fx.encrypted {
 		add("META-INF/encryption.xml", `<encryption/>`, zip.Deflate)
@@ -87,7 +102,9 @@ func writeEPUB(t *testing.T, p string, fx fixture) {
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+	data := bytes.ReplaceAll(buf.Bytes(), []byte("META-INF\x00"), []byte("META-INF/"))
+	data = bytes.ReplaceAll(data, []byte("OEBPS\x00"), []byte("OEBPS/"))
+	if err := os.WriteFile(p, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -274,6 +291,17 @@ func TestBuildAudioVariantsAndPackageForms(t *testing.T) {
 		}
 		if strings.Contains(opf, "<item ") || strings.Contains(opf, "<meta ") {
 			t.Errorf("unprefixed element inserted:\n%s", opf)
+		}
+	})
+	t.Run("directory-entries", func(t *testing.T) {
+		in := setup(t, fixture{dirEntries: true})
+		var out bytes.Buffer
+		if _, err := Build(context.Background(), in, &out); err != nil {
+			t.Fatal(err)
+		}
+		_, files := readZip(t, out.Bytes())
+		if _, ok := files["OEBPS/liseur-overlay/0001.smil"]; !ok {
+			t.Fatalf("no overlay written: %v", keys(files))
 		}
 	})
 	t.Run("opus", func(t *testing.T) {

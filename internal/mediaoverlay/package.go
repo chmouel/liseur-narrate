@@ -398,7 +398,9 @@ func writeArchive(w io.Writer, arch *epub.Archive, replaced map[string][]byte, e
 		return err
 	}
 	for _, f := range arch.Files() {
-		if f.Name == "mimetype" {
+		// Calibre stores directories as deflated entries with a few payload
+		// bytes, which zip.Writer refuses to copy. EPUB needs none of them.
+		if f.Name == "mimetype" || strings.HasSuffix(f.Name, "/") {
 			continue
 		}
 		if b, ok := replaced[f.Name]; ok {
