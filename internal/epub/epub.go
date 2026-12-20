@@ -398,9 +398,7 @@ func ChapterText(data []byte) (string, error) {
 					}
 				}
 			}
-			switch n.Data {
-			case "p", "li", "div", "h1", "h2", "h3", "h4", "h5", "h6", "br",
-				"section", "article", "blockquote", "pre", "dt", "dd", "td", "th", "figcaption":
+			if isBlock(n.Data) {
 				flush()
 				defer flush()
 			}
