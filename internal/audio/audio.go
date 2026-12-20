@@ -457,3 +457,43 @@ func quietCut(pcm []byte) int {
 	fromEnd := (numWindows - 1) - bestIdx
 	return len(pcm) - fromEnd*winBytes - winBytes/2
 }
+
+// Codec returns the codec name of the first audio stream.
+func Codec(ctx context.Context, filePath string) (string, error) {
+	args := append([]string{"-v", "error"}, inputOptions(filePath)...)
+	args = append(args, "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", filePath)
+	out, err := exec.CommandContext(ctx, "ffprobe", args...).Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("ffprobe %s: %w", filepath.Base(filePath), err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// Duration returns a file's container duration in milliseconds.
+func Duration(ctx context.Context, filePath string) (int64, error) {
+	info, err := probe(ctx, filePath)
+	if err != nil {
+		return 0, err
+	}
+	dur, err := strconv.ParseFloat(info.Format.Duration, 64)
+	if err != nil || dur <= 0 {
+		return 0, fmt.Errorf("invalid audio duration %q", info.Format.Duration)
+	}
+	return int64(math.Round(1000 * dur)), nil
+}
+
+// TranscodeAAC re-encodes the first audio stream to AAC-LC in an M4A file.
+func TranscodeAAC(ctx context.Context, in, out string) error {
+	args := append([]string{"-nostdin", "-v", "error", "-y"}, inputOptions(in)...)
+	args = append(args, "-i", in, "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "96k", "-f", "mp4", out)
+	if msg, err := exec.CommandContext(ctx, "ffmpeg", args...).CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("ffmpeg transcode %s: %w: %s", filepath.Base(in), err, strings.TrimSpace(string(msg)))
+	}
+	return nil
+}

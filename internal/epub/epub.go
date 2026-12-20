@@ -134,14 +134,38 @@ func ReadBook(filePath string) (*Book, error) {
 		lang = ""
 	}
 
+	var chapters []Chapter
+	hasText := false
+	for _, resolved := range spineDocuments(arch, pkg, opfName) {
+		raw, err := arch.readByName(resolved)
+		if err != nil {
+			return nil, err
+		}
+		text, err := ChapterText(raw)
+		if err != nil {
+			return nil, fmt.Errorf("parse chapter %q: %w", resolved, err)
+		}
+		if text != "" {
+			hasText = true
+		}
+		chapters = append(chapters, Chapter{Href: resolved, Text: text})
+	}
+	if !hasText {
+		return nil, errors.New("EPUB has no readable chapters")
+	}
+
+	return BuildBook(digest, lang, chapters)
+}
+
+// spineDocuments returns the archive paths of the linear XHTML spine
+// documents, in reading order, as used for Chapter.Href.
+func spineDocuments(arch *epubArchive, pkg *opfPackage, opfName string) []string {
 	baseDir := path.Dir(strings.ReplaceAll(opfName, "\\", "/"))
 	if baseDir == "." {
 		baseDir = ""
 	}
-
 	seen := make(map[string]bool)
-	var chapters []Chapter
-	hasText := false
+	var out []string
 	for _, ref := range pkg.Spine {
 		if strings.EqualFold(ref.Linear, "no") {
 			continue
@@ -163,35 +187,25 @@ func ReadBook(filePath string) (*Book, error) {
 			!strings.HasSuffix(lowerPath, ".xhtml") {
 			continue
 		}
-		unescaped, err := url.PathUnescape(u.Path)
-		if err != nil {
-			unescaped = u.Path
-		}
-		joined := path.Clean(path.Join(baseDir, strings.ReplaceAll(unescaped, "\\", "/")))
-		joined = strings.TrimLeft(joined, "/")
-		resolved := arch.resolve(joined)
+		resolved := arch.resolveHref(baseDir, u.Path)
 		if resolved == "" || seen[resolved] {
 			continue
 		}
 		seen[resolved] = true
-		raw, err := arch.readByName(resolved)
-		if err != nil {
-			return nil, err
-		}
-		text, err := ChapterText(raw)
-		if err != nil {
-			return nil, fmt.Errorf("parse chapter %q: %w", resolved, err)
-		}
-		if text != "" {
-			hasText = true
-		}
-		chapters = append(chapters, Chapter{Href: resolved, Text: text})
+		out = append(out, resolved)
 	}
-	if !hasText {
-		return nil, errors.New("EPUB has no readable chapters")
-	}
+	return out
+}
 
-	return BuildBook(digest, lang, chapters)
+// resolveHref resolves a manifest href path relative to the OPF directory
+// to an archive entry name, or "" when absent.
+func (a *epubArchive) resolveHref(baseDir, hrefPath string) string {
+	unescaped, err := url.PathUnescape(hrefPath)
+	if err != nil {
+		unescaped = hrefPath
+	}
+	joined := path.Clean(path.Join(baseDir, strings.ReplaceAll(unescaped, "\\", "/")))
+	return a.resolve(strings.TrimLeft(joined, "/"))
 }
 
 // BuildBook constructs a Book (passages, words, UTF-16 offsets, normalized char stream)
