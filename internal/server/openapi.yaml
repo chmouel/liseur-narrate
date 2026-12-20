@@ -95,7 +95,6 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Mismatch' }
         '500': { $ref: '#/components/responses/Error' }
-        '503': { $ref: '#/components/responses/Error' }
         '507': { $ref: '#/components/responses/Error' }
   /jobs/local:
     post:
@@ -251,6 +250,7 @@ paths:
                   - $ref: '#/components/schemas/Job'
                   - $ref: '#/components/schemas/ErrorBody'
         '500': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
         '507': { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:

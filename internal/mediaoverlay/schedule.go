@@ -41,6 +41,10 @@ type Report struct {
 	PassageFallbacks int   // passages narrated as a whole
 	DroppedPassages  int   // passages that broke playback order
 	UnalignedMS      int64 // audio played without highlighting
+
+	// wordParsByChapter records word pars per chapter so a chapter whose
+	// rewrite is discarded no longer counts as narrated word by word.
+	wordParsByChapter map[string]int
 }
 
 type item struct {
@@ -96,6 +100,10 @@ func Schedule(chapters []Chapter, passages []alignment.AlignedPassage, durationM
 				items = append(items, item{Par{ch.Href, id, w[2], w[3]}, pl.chapter, int(w[0]), int(w[1])})
 			}
 			rep.WordPars += len(p.Words)
+			if rep.wordParsByChapter == nil {
+				rep.wordParsByChapter = map[string]int{}
+			}
+			rep.wordParsByChapter[ch.Href] += len(p.Words)
 			continue
 		}
 		rep.PassageFallbacks++

@@ -149,7 +149,6 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "Expected a multipart upload")
@@ -314,7 +313,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 	cleanup = false
 
 	if r.URL.Query().Get("wait") == "1" {
-		s.serveResult(w, r, snap.ID, true)
+		s.serveResult(w, r, snap.ID, true, "")
 		return
 	}
 	writeJobResponse(w, http.StatusAccepted, snap)
@@ -572,15 +571,15 @@ func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
 		return
 	}
-	s.serveResult(w, r, id, r.URL.Query().Get("wait") == "1")
-}
-
-func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, wait bool) {
-	format := r.URL.Query().Get("format")
-	if format != "" && format != "transcribe" && format != "epub" {
-		writeError(w, http.StatusBadRequest, "invalid_format", "format must be transcribe or epub")
+	format, err := parseFormat(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_format", err.Error())
 		return
 	}
+	s.serveResult(w, r, id, r.URL.Query().Get("wait") == "1", format)
+}
+
+func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, wait bool, format string) {
 	for {
 		ch := s.mgr.Changed()
 		snap, err := s.mgr.Get(id)
@@ -661,6 +660,15 @@ func (s *Server) serveNarrated(w http.ResponseWriter, r *http.Request, id string
 	h.Set("Location", "/jobs/"+id)
 	h.Set("Cache-Control", "no-store")
 	http.ServeFile(w, r, s.mgr.NarratedPath(id))
+}
+
+// parseFormat validates the optional format query parameter.
+func parseFormat(r *http.Request) (string, error) {
+	format := r.URL.Query().Get("format")
+	if format != "" && format != "transcribe" && format != "epub" {
+		return "", errors.New("format must be transcribe or epub")
+	}
+	return format, nil
 }
 
 // dedupKey identifies a submission by language, EPUB digest, and input files.

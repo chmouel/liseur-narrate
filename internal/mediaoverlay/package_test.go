@@ -223,8 +223,7 @@ func TestBuildNarratedEPUB(t *testing.T) {
 	}
 
 	smil := files["OEBPS/liseur-overlay/0001.smil"]
-	if !strings.Contains(smil, `<text src="../Text/ch%201.xhtml#lt-w1"/><audio src="audio-001.mp3" clipBegin="0.000s" clipEnd="0.200s"/>`) &&
-		!strings.Contains(smil, `#lt-g1"/><audio src="audio-001.mp3" clipBegin="0.000s" clipEnd="0.200s"/>`) {
+	if !strings.Contains(smil, `<text src="../Text/ch%201.xhtml#lt-g1"/><audio src="audio-001.mp3" clipBegin="0.000s" clipEnd="0.200s"/>`) {
 		t.Errorf("intro gap missing:\n%s", smil)
 	}
 	// The word crossing the track boundary is split across both files.

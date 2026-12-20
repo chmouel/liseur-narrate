@@ -50,6 +50,7 @@ type element struct {
 	closeStart, closeEnd int // -1 when never explicitly closed
 	block                bool
 	flow                 bool // not phrasing content: a span must not contain it
+	foreign              bool // svg or math (or descended from them): no markup inside
 	hasID                bool
 	id                   string
 	selfClosing          bool
@@ -221,7 +222,8 @@ func (a *Annotator) scan() error {
 				}
 			}
 			el.block = isBlock(tag)
-			el.flow = el.block || isFlow(tag)
+			el.flow = el.block || isFlow(tag) || tag == "svg" || tag == "math"
+			el.foreign = tag == "svg" || tag == "math" || (el.parent >= 0 && a.elems[el.parent].foreign)
 			idx := len(a.elems)
 			if el.flow {
 				a.flowOpens = append(a.flowOpens, start)
@@ -423,6 +425,9 @@ func (a *Annotator) byteRange(start, end int) (int, int, bool) {
 	}
 	s, e := first.start, last.end
 	ps, pe := a.texts[first.startNode], a.texts[last.endNode]
+	if ps < 0 || pe < 0 || a.elems[ps].foreign || a.elems[pe].foreign {
+		return 0, 0, false
+	}
 	if first.startNode == last.endNode {
 		return s, e, true
 	}
@@ -497,8 +502,23 @@ func (a *Annotator) Anchor(off int) (string, bool) {
 	}
 	var at int
 	if i == 0 {
-		at = a.runes[0].start
-		for el := a.texts[a.runes[0].startNode]; el >= 0 && !a.elems[el].flow && a.elems[el].openEnd == at; el = a.elems[el].parent {
+		// A leading text node outside any element (e.g. a UTF-8 BOM before
+		// the XML declaration) cannot carry markup; advance to the first
+		// canonical rune inside an element.
+		for i < len(a.runes) {
+			sn := a.runes[i].startNode
+			if sn >= 0 {
+				if p := a.texts[sn]; p >= 0 && !a.elems[p].foreign {
+					break
+				}
+			}
+			i++
+		}
+		if i == len(a.runes) {
+			return "", false
+		}
+		at = a.runes[i].start
+		for el := a.texts[a.runes[i].startNode]; el >= 0 && !a.elems[el].flow && a.elems[el].openEnd == at; el = a.elems[el].parent {
 			at = a.elems[el].openStart
 		}
 		for _, w := range a.wrapped {
@@ -509,6 +529,9 @@ func (a *Annotator) Anchor(off int) (string, bool) {
 	} else {
 		prev := a.runes[i-1]
 		if prev.end < 0 {
+			return "", false
+		}
+		if pe := a.texts[prev.endNode]; pe < 0 || a.elems[pe].foreign {
 			return "", false
 		}
 		at = prev.end
@@ -534,6 +557,9 @@ func (a *Annotator) Block(off int) (string, bool) {
 		return "", false
 	}
 	el := a.texts[a.runes[i].startNode]
+	if el < 0 || a.elems[el].foreign {
+		return "", false
+	}
 	for el >= 0 && !a.elems[el].block {
 		el = a.elems[el].parent
 	}
@@ -607,13 +633,29 @@ func (a *Annotator) Bytes() ([]byte, error) {
 func wellFormed(raw []byte) bool {
 	d := xml.NewDecoder(bytes.NewReader(raw))
 	d.Entity = xml.HTMLEntity
+	depth, roots := 0, 0
+	seenElement := false
 	for {
-		_, err := d.Token()
+		tok, err := d.Token()
 		if errors.Is(err, io.EOF) {
-			return true
+			return depth == 0 && roots == 1
 		}
 		if err != nil {
 			return false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if depth == 0 {
+				roots++
+			}
+			depth++
+			seenElement = true
+		case xml.EndElement:
+			depth--
+		case xml.ProcInst:
+			if t.Target == "xml" && seenElement {
+				return false
+			}
 		}
 	}
 }

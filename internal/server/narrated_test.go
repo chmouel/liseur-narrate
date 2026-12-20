@@ -94,15 +94,18 @@ func uploadJob(t *testing.T, ts *httptest.Server, epubBytes, m4b []byte, wait bo
 	return strings.TrimPrefix(resp.Header.Get("Location"), "/jobs/")
 }
 
-func get(t *testing.T, c *http.Client, url string) (*http.Response, []byte) {
+func get(t *testing.T, c *http.Client, url string) (*http.Response, []byte, error) {
 	t.Helper()
 	resp, err := c.Get(url)
 	if err != nil {
-		t.Fatal(err)
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	return resp, b
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, nil, err
+	}
+	return resp, b, nil
 }
 
 func errorCode(b []byte) string {
@@ -118,12 +121,20 @@ func TestNarratedEPUBDownload(t *testing.T) {
 	id := uploadJob(t, ts, makeTestEPUB(t, "en", narratedText), m4b, true)
 	base := ts.URL + "/jobs/" + id + "/result"
 
-	if resp, b := get(t, http.DefaultClient, base+"?format=pdf"); resp.StatusCode != 400 || errorCode(b) != "invalid_format" {
+	resp, b, err := get(t, http.DefaultClient, base+"?format=pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 400 || errorCode(b) != "invalid_format" {
 		t.Fatalf("bad format: %d %s", resp.StatusCode, b)
 	}
 
 	restore := server.SetFreeBytesForTest(func(string) (int64, error) { return 0, nil })
-	if resp, b := get(t, http.DefaultClient, base+"?format=epub"); resp.StatusCode != 507 || errorCode(b) != "insufficient_storage" {
+	resp, b, err = get(t, http.DefaultClient, base+"?format=epub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 507 || errorCode(b) != "insufficient_storage" {
 		t.Fatalf("full disk: %d %s", resp.StatusCode, b)
 	}
 	restore()
@@ -135,10 +146,15 @@ func TestNarratedEPUBDownload(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			resp, b := get(t, http.DefaultClient, base+"?format=epub")
+			resp, b, err := get(t, http.DefaultClient, base+"?format=epub")
+			if err != nil {
+				t.Errorf("epub: %v", err)
+				return
+			}
 			if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "application/epub+zip" ||
 				resp.Header.Get("X-Overlay-Word-Coverage") == "" || !strings.Contains(resp.Header.Get("Content-Disposition"), "book-narrated.epub") {
 				t.Errorf("epub: %d %v %s", resp.StatusCode, resp.Header, b)
+				return
 			}
 			bodies[i] = b
 		}()
@@ -168,13 +184,20 @@ func TestNarratedEPUBDownload(t *testing.T) {
 	}
 
 	// A later request is served from the cached export with its report.
-	resp, b := get(t, http.DefaultClient, base+"?format=epub")
+	resp, b, err = get(t, http.DefaultClient, base+"?format=epub")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if resp.StatusCode != 200 || !bytes.Equal(b, bodies[0]) || resp.Header.Get("X-Overlay-Cues") == "" || resp.Header.Get("X-Overlay-Word-Coverage") != "1.0000" {
 		t.Fatalf("cached export: %d %v", resp.StatusCode, resp.Header)
 	}
 
 	// The default download is unchanged.
-	if resp, b := get(t, http.DefaultClient, base); resp.StatusCode != 200 || !strings.HasPrefix(string(b), `{"format":"liseur-transcribe"`) {
+	resp, b, err = get(t, http.DefaultClient, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 || !strings.HasPrefix(string(b), `{"format":"liseur-transcribe"`) {
 		t.Fatalf("transcript: %d %.60s", resp.StatusCode, b)
 	}
 }
@@ -187,14 +210,26 @@ func TestNarratedEPUBUnavailableAndUnsupported(t *testing.T) {
 	})
 	id := uploadJob(t, ts, epub2, m4b, false)
 	base := ts.URL + "/jobs/" + id + "/result"
-	if resp, _ := get(t, http.DefaultClient, base+"?format=epub"); resp.StatusCode != 409 {
+	resp, _, err := get(t, http.DefaultClient, base+"?format=epub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 409 {
 		t.Fatalf("active job: %d", resp.StatusCode)
 	}
-	if resp, b := get(t, http.DefaultClient, base+"?format=epub&wait=1"); resp.StatusCode != 422 || errorCode(b) != "unsupported_epub" {
+	resp, b, err := get(t, http.DefaultClient, base+"?format=epub&wait=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 422 || errorCode(b) != "unsupported_epub" {
 		t.Fatalf("epub2: %d %s", resp.StatusCode, b)
 	}
 	// A failed export leaves the transcript downloadable.
-	if resp, _ := get(t, http.DefaultClient, base); resp.StatusCode != 200 {
+	resp, _, err = get(t, http.DefaultClient, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 {
 		t.Fatalf("transcript after failed export: %d", resp.StatusCode)
 	}
 }
@@ -228,19 +263,31 @@ func TestNarratedEPUBLocalJob(t *testing.T) {
 	}
 	resp.Body.Close()
 	id := strings.TrimPrefix(resp.Header.Get("Location"), "/jobs/")
-	if resp, _ := get(t, http.DefaultClient, ts.URL+"/jobs/"+id+"/result?wait=1"); resp.StatusCode != 200 {
+	resp, _, err = get(t, http.DefaultClient, ts.URL+"/jobs/"+id+"/result?wait=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 {
 		t.Fatalf("local job: %d", resp.StatusCode)
 	}
 	path := "/jobs/" + id + "/result?format=epub"
 
-	if resp, b := get(t, http.DefaultClient, ts.URL+path); resp.StatusCode != 403 || errorCode(b) != "local_export" {
+	resp, b, err := get(t, http.DefaultClient, ts.URL+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 403 || errorCode(b) != "local_export" {
 		t.Fatalf("tcp export of local job: %d %s", resp.StatusCode, b)
 	}
 	changed := rewriteEntry(t, orig, "ch.xhtml", func(s string) string { return strings.Replace(s, "rain", "snow", 1) })
 	if err := os.WriteFile(epubPath, changed, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if resp, b := get(t, unix, "http://localhost"+path); resp.StatusCode != 409 || errorCode(b) != "inputs_changed" {
+	resp, b, err = get(t, unix, "http://localhost"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 409 || errorCode(b) != "inputs_changed" {
 		t.Fatalf("changed epub: %d %s", resp.StatusCode, b)
 	}
 	if err := os.WriteFile(epubPath, orig, 0o600); err != nil {
@@ -250,31 +297,57 @@ func TestNarratedEPUBLocalJob(t *testing.T) {
 	if err := os.Rename(m4bPath, moved); err != nil {
 		t.Fatal(err)
 	}
-	if resp, b := get(t, unix, "http://localhost"+path); resp.StatusCode != 409 || errorCode(b) != "inputs_changed" {
+	resp, b, err = get(t, unix, "http://localhost"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 409 || errorCode(b) != "inputs_changed" {
 		t.Fatalf("missing recording: %d %s", resp.StatusCode, b)
 	}
 	if err := os.Rename(moved, m4bPath); err != nil {
 		t.Fatal(err)
 	}
-	if resp, _ := get(t, unix, "http://localhost"+path); resp.StatusCode != 200 {
+	resp, _, err = get(t, unix, "http://localhost"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 {
 		t.Fatalf("unix export: %d", resp.StatusCode)
 	}
 }
 
 func TestNarratedEPUBDeleteDuringExport(t *testing.T) {
 	mgr, _, ts, tmp := narratedServer(t, 0)
-	m4b := makeTestAudio(t, filepath.Join(tmp, "book.m4b"), "3")
-	id := uploadJob(t, ts, makeTestEPUB(t, "en", narratedText), m4b, true)
+	oggPath := filepath.Join(tmp, "track-0001.ogg")
+	ogg := makeTestAudio(t, oggPath, "3")
+	body, ct := makeMultipart(t, makeTestEPUB(t, "en", narratedText), "tracks", "track-0001.ogg", [][]byte{ogg})
+	resp, err := http.Post(ts.URL+"/jobs?language=en&wait=1", ct, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("submit: %d", resp.StatusCode)
+	}
+	id := strings.TrimPrefix(resp.Header.Get("Location"), "/jobs/")
+	// HasSpace is called while the export is registered, so closing started
+	// there orders the delete after the export begins; the Vorbis track keeps
+	// transcoding in flight so the delete lands mid-build.
+	started := make(chan struct{})
 	errc := make(chan error, 1)
 	go func() {
-		_, err := mgr.Export(context.Background(), id, jobs.ExportOptions{})
+		_, err := mgr.Export(context.Background(), id, jobs.ExportOptions{HasSpace: func(int64) bool {
+			close(started)
+			return true
+		}})
 		errc <- err
 	}()
-	time.Sleep(20 * time.Millisecond)
+	<-started
 	if err := mgr.Delete(id); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-errc; err != nil && !errors.Is(err, jobs.ErrNotFound) {
+	if err := <-errc; !errors.Is(err, jobs.ErrNotFound) {
 		t.Fatalf("export after delete: %v", err)
 	}
 	if _, err := os.Stat(mgr.JobDir(id)); !os.IsNotExist(err) {

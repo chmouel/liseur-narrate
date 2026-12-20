@@ -173,6 +173,62 @@ func TestAnnotateAnchorsPrefixAndStylesheet(t *testing.T) {
 	}
 }
 
+func TestAnnotateBOMChapterAnchorsInsideBody(t *testing.T) {
+	// The BOM is outside every element; anchors must not be placed before it.
+	raw := "\xef\xbb\xbf<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body><p>Hello world.</p></body></html>"
+	a, err := NewAnnotator([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Text() != "\ufeff\nHello world." {
+		t.Fatalf("text %q", a.Text())
+	}
+	id, ok := a.Anchor(0)
+	if !ok {
+		t.Fatal("anchor at 0 refused")
+	}
+	out, err := a.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(out)
+	if !strings.HasPrefix(s, "\xef\xbb\xbf<?xml") {
+		t.Fatalf("markup inserted before the XML declaration:\n%s", s)
+	}
+	if !strings.Contains(s, `<p><span id="`+id+`"></span>Hello`) {
+		t.Fatalf("anchor not placed inside <body>:\n%s", s)
+	}
+}
+
+func TestAnnotateForeignContentRejected(t *testing.T) {
+	raw := `<html><body><p>alpha <svg viewBox="0 0 10 10"><text>beta</text></svg> gamma</p></body></html>`
+	a, err := NewAnnotator([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Text() != "alpha beta gamma" {
+		t.Fatalf("text %q", a.Text())
+	}
+	spans := wordSpans(a.Text())
+	beta := spans[1]
+	if _, ok := a.Wrap(beta[0], beta[1], 'w'); ok {
+		t.Fatal("wrap inside svg accepted")
+	}
+	if a.CanWrap(spans[0][0], spans[2][1]) {
+		t.Fatal("span widened across svg accepted")
+	}
+	if _, ok := a.Anchor(beta[1]); ok {
+		t.Fatal("anchor inside svg accepted")
+	}
+	if _, ok := a.Block(beta[0]); ok {
+		t.Fatal("block inside svg accepted")
+	}
+	gamma := spans[2]
+	if _, ok := a.Wrap(gamma[0], gamma[1], 'w'); !ok {
+		t.Fatal("wrap outside svg refused")
+	}
+}
+
 func TestAnnotateRejectsUnmappableMarkup(t *testing.T) {
 	// A legacy entity without semicolon decodes differently from the raw scan.
 	if _, err := NewAnnotator([]byte(`<html><body><p>a &amp b</p></body></html>`)); err == nil {

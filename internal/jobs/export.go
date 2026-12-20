@@ -64,7 +64,7 @@ func (m *Manager) Export(ctx context.Context, id string, opts ExportOptions) (me
 	}
 	run, ok := m.exports[id]
 	if !ok {
-		if m.stopping || !m.running {
+		if m.stopping || !m.running || m.stopCtx.Err() != nil {
 			m.mu.Unlock()
 			return mediaoverlay.Result{}, ErrStopping
 		}
@@ -92,9 +92,13 @@ func (m *Manager) Export(ctx context.Context, id string, opts ExportOptions) (me
 	if run.err != nil {
 		m.mu.Lock()
 		_, exists := m.jobs[id]
+		stopping := m.stopping
 		m.mu.Unlock()
 		if !exists {
 			return mediaoverlay.Result{}, ErrNotFound
+		}
+		if stopping || m.stopCtx.Err() != nil {
+			return mediaoverlay.Result{}, ErrStopping
 		}
 	}
 	return run.res, run.err

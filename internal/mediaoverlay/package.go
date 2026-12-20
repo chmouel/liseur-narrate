@@ -150,6 +150,7 @@ func Build(ctx context.Context, in Inputs, w io.Writer) (Result, error) {
 		out, err := ch.Ann.Bytes()
 		if err != nil {
 			unmapped++
+			res.WordPars -= rep.wordParsByChapter[ch.Href]
 			for _, i := range idx {
 				pars[i].Fragment = ""
 			}
