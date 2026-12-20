@@ -4,7 +4,7 @@ Native Go QuartzNet CTC forced alignment server powered by ONNX Runtime.
 Matches an audiobook (`.m4b` or ordered `.mp3`/`.ogg`/`.opus` tracks) directly
 to its EPUB and emits `.transcribe` v1 word and passage timings compatible with
 [Liseur Sync](https://github.com/chmouel/liseur-sync). Both originals remain
-intact.
+intact. Read [why Liseur keeps them separate](https://chmouel.github.io/liseur-sync/transcribe/#why-separate).
 
 ## Install and run
 

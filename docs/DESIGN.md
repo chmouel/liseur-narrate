@@ -22,6 +22,20 @@ EPUB extraction (HTML5 + NFC + UTF-16 offsets)
   → Atomic .transcribe v1 JSON Lines output
 ```
 
+## The EPUB, audio and timing map
+
+The EPUB and recording are read-only inputs. Transcribe writes a separate
+`.transcribe` v1 JSON Lines file: its header identifies the EPUB and recording,
+and its passages connect places in the EPUB text to times in the audio. It does
+not rewrite the EPUB or package the recording inside it. Sync checks the map
+against the current edition and available recording details before using it. A
+new map can be generated without changing the book, but keeping the EPUB
+unchanged does not make every timing exact; alignment still depends on the
+edition and recording.
+
+For the user-facing explanation, see the
+[Liseur Sync Transcribe guide](https://chmouel.github.io/liseur-sync/transcribe/#why-separate).
+
 ## Verified QuartzNet 15×5 ONNX Contract
 
 All Storyteller QuartzNet 15×5 FP32 ONNX exports share the same ONNX graph
