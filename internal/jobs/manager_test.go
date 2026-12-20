@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chmouel/liseur-transcribe/internal/alignment"
-	"github.com/chmouel/liseur-transcribe/internal/audio"
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
-	"github.com/chmouel/liseur-transcribe/internal/jobs"
+	"github.com/chmouel/liseur-narrate/internal/alignment"
+	"github.com/chmouel/liseur-narrate/internal/audio"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/jobs"
 )
 
 type countingEngine struct {
@@ -318,7 +318,7 @@ func TestPipelineReplayWithDifferentEPUB(t *testing.T) {
 		Engine: eng, Audio: audio.Source{Single: path}, ChunkSeconds: 25,
 		EPUBPath:     filepath.Join(dir, "book.epub"),
 		EmissionsDir: filepath.Join(dir, "emissions"),
-		OutputPath:   filepath.Join(dir, "book.transcribe"),
+		OutputPath:   filepath.Join(dir, "book.narrate"),
 	}
 	run := func(printed string, mismatch bool) alignment.Result {
 		t.Helper()

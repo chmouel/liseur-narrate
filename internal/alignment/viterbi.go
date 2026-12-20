@@ -5,7 +5,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
 )
 
 // ErrImpossibleAlignment indicates that the emission frames cannot produce the target CTC token sequence.

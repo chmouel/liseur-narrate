@@ -17,9 +17,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/jobs"
-	"github.com/chmouel/liseur-transcribe/internal/server"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/jobs"
+	"github.com/chmouel/liseur-narrate/internal/server"
 )
 
 type modelProvider struct {
@@ -38,7 +38,7 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		if err := runServe(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "liseur-transcribe: %v\n", err)
+			fmt.Fprintf(os.Stderr, "liseur-narrate: %v\n", err)
 			os.Exit(1)
 		}
 	case "-h", "--help", "help":
@@ -51,14 +51,14 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "Usage: liseur-transcribe serve [flags]\n")
+	fmt.Fprintf(os.Stderr, "Usage: liseur-narrate serve [flags]\n")
 }
 
 func defaultSocketPath() string {
 	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return filepath.Join(dir, "liseur-transcribe.sock")
+		return filepath.Join(dir, "liseur-narrate.sock")
 	}
-	return filepath.Join(xdgDataHome(), "liseur-transcribe.sock")
+	return filepath.Join(xdgDataHome(), "liseur-narrate.sock")
 }
 
 func xdgDataHome() string {
@@ -101,8 +101,8 @@ func runServe(args []string) error {
 	bind := fs.String("bind", "127.0.0.1", "TCP address to bind")
 	port := fs.Int("port", 8765, "TCP port")
 	socketPath := fs.String("socket", defaultSocketPath(), "Unix socket path for /jobs/local (empty disables)")
-	dataDir := fs.String("data-dir", filepath.Join(xdgDataHome(), "liseur-transcribe", "jobs"), "Persistent job and checkpoint directory")
-	cacheDir := fs.String("cache-dir", filepath.Join(xdgCacheHome(), "liseur-transcribe"), "Persistent QuartzNet model cache directory")
+	dataDir := fs.String("data-dir", filepath.Join(xdgDataHome(), "liseur-narrate", "jobs"), "Persistent job and checkpoint directory")
+	cacheDir := fs.String("cache-dir", filepath.Join(xdgCacheHome(), "liseur-narrate"), "Persistent QuartzNet model cache directory")
 	modelDir := fs.String("model-dir", os.Getenv("LISEUR_MODEL_DIR"), "Override with a single pre-mounted model directory")
 	ortLib := fs.String("ort-lib", os.Getenv("LISEUR_ORT_LIB"), "Path to libonnxruntime.so")
 	threads := fs.Int("threads", defaultThreads, "ONNX Runtime intra-op CPU threads")

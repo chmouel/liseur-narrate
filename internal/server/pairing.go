@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/chmouel/liseur-transcribe/internal/jobs"
+	"github.com/chmouel/liseur-narrate/internal/jobs"
 )
 
 // PairingFile holds the shared secret once a client has paired.

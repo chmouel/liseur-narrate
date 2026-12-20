@@ -61,7 +61,7 @@ func TestRealQuartzNetInferenceFourLanguages(t *testing.T) {
 	if err != nil {
 		t.Skip("no home dir")
 	}
-	cacheDir := filepath.Join(home, ".cache", "liseur-transcribe")
+	cacheDir := filepath.Join(home, ".cache", "liseur-narrate")
 	mgr := &ModelManager{
 		CacheDir:      cacheDir,
 		Threads:       2,

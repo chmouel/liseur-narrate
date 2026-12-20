@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/jobs"
-	"github.com/chmouel/liseur-transcribe/internal/server"
-	"github.com/chmouel/liseur-transcribe/internal/transcript"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/jobs"
+	"github.com/chmouel/liseur-narrate/internal/server"
+	"github.com/chmouel/liseur-narrate/internal/transcript"
 )
 
 type testModelProvider struct {
@@ -51,7 +51,7 @@ func TestRealQuartzNetEndToEndLanguages(t *testing.T) {
 	if err != nil {
 		t.Skip("no home dir")
 	}
-	cacheDir := filepath.Join(home, ".cache", "liseur-transcribe")
+	cacheDir := filepath.Join(home, ".cache", "liseur-narrate")
 	models := &ctc.ModelManager{
 		CacheDir:      cacheDir,
 		Threads:       2,
@@ -228,13 +228,13 @@ func TestRealQuartzNetEndToEndLanguages(t *testing.T) {
 	})
 }
 
-func verifyWithLiseurSync(t *testing.T, liseurSyncDir string, epubBytes, transcribeBytes []byte, hdr transcript.Header) {
+func verifyWithLiseurSync(t *testing.T, liseurSyncDir string, epubBytes, narrateBytes []byte, hdr transcript.Header) {
 	t.Helper()
 	dir := t.TempDir()
 	epubPath := filepath.Join(dir, "book.epub")
-	trPath := filepath.Join(dir, "book.transcribe")
+	trPath := filepath.Join(dir, "book.narrate")
 	_ = os.WriteFile(epubPath, epubBytes, 0o600)
-	_ = os.WriteFile(trPath, transcribeBytes, 0o600)
+	_ = os.WriteFile(trPath, narrateBytes, 0o600)
 
 	harnessDir := filepath.Join(dir, "harness")
 	if err := os.MkdirAll(harnessDir, 0o700); err != nil {

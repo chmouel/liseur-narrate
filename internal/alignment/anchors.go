@@ -5,8 +5,8 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/epub"
 )
 
 // GreedyPoint is a single character from greedy CTC decoding with its absolute timestamp.

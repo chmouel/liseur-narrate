@@ -18,9 +18,9 @@ import (
 
 	"golang.org/x/net/html"
 
-	"github.com/chmouel/liseur-transcribe/internal/audio"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
-	"github.com/chmouel/liseur-transcribe/internal/transcript"
+	"github.com/chmouel/liseur-narrate/internal/audio"
+	"github.com/chmouel/liseur-narrate/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/transcript"
 )
 
 var (

@@ -2,6 +2,6 @@
 .github
 docs
 tmp
-*.transcribe
-*.transcribe.part
-liseur-transcribe
+*.narrate
+*.narrate.part
+liseur-narrate

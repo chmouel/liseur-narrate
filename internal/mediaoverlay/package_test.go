@@ -14,9 +14,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/chmouel/liseur-transcribe/internal/alignment"
-	"github.com/chmouel/liseur-transcribe/internal/audio"
-	"github.com/chmouel/liseur-transcribe/internal/transcript"
+	"github.com/chmouel/liseur-narrate/internal/alignment"
+	"github.com/chmouel/liseur-narrate/internal/audio"
+	"github.com/chmouel/liseur-narrate/internal/transcript"
 )
 
 const testOPF = `<?xml version="1.0" encoding="UTF-8"?>
@@ -128,7 +128,7 @@ func genAudio(t *testing.T, p string, args ...string) {
 func setup(t *testing.T, fx fixture) Inputs {
 	t.Helper()
 	dir := t.TempDir()
-	in := Inputs{EPUBPath: filepath.Join(dir, "book.epub"), TranscriptPath: filepath.Join(dir, "book.transcribe"), TempDir: dir}
+	in := Inputs{EPUBPath: filepath.Join(dir, "book.epub"), TranscriptPath: filepath.Join(dir, "book.narrate"), TempDir: dir}
 	writeEPUB(t, in.EPUBPath, fx)
 	switch fx.audio {
 	case "m4b":

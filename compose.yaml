@@ -1,16 +1,16 @@
 services:
-  liseur-transcribe:
+  liseur-narrate:
     build: .
-    image: ghcr.io/chmouel/liseur-transcribe:latest
+    image: ghcr.io/chmouel/liseur-narrate:latest
     ports:
-      - "${LISEUR_TRANSCRIBE_BIND:-127.0.0.1}:8765:8765"
+      - "${LISEUR_NARRATE_BIND:-127.0.0.1}:8765:8765"
     environment:
       LISEUR_ALLOW_DOWNLOAD: "1"
     volumes:
-      - transcribe-data:/data
-      - transcribe-models:/data/cache/liseur-transcribe
+      - narrate-data:/data
+      - narrate-models:/data/cache/liseur-narrate
     command: ["serve", "--bind", "0.0.0.0", "--port", "8765"]
 
 volumes:
-  transcribe-data:
-  transcribe-models:
+  narrate-data:
+  narrate-models:

@@ -9,7 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/chmouel/liseur-transcribe/internal/mediaoverlay"
+	"github.com/chmouel/liseur-narrate/internal/mediaoverlay"
 )
 
 var (

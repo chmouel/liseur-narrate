@@ -8,8 +8,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/epub"
 )
 
 // ErrMismatch is returned when the audio and EPUB do not match reliably enough to publish.
@@ -32,7 +32,7 @@ type AlignedWord struct {
 	Confidence  float64
 }
 
-// AlignedPassage is a canonical EPUB passage ready for .transcribe v1 serialization.
+// AlignedPassage is a canonical EPUB passage ready for .narrate v1 serialization.
 type AlignedPassage struct {
 	Href        string     `json:"href"`
 	StartOffset int        `json:"start_offset"`

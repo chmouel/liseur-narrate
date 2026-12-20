@@ -7,14 +7,14 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/chmouel/liseur-transcribe/internal/alignment"
-	"github.com/chmouel/liseur-transcribe/internal/audio"
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/alignment"
+	"github.com/chmouel/liseur-narrate/internal/audio"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
 )
 
 func TestPublishRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	outPath := filepath.Join(dir, "book.transcribe")
+	outPath := filepath.Join(dir, "book.narrate")
 	lang := "fr"
 	hdr := Header{
 		AudioSHA256:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
@@ -55,7 +55,7 @@ func TestPublishRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadHeader: %v", err)
 	}
-	if gotHdr.Format != "liseur-transcribe" || gotHdr.Version != 1 || gotHdr.Alignment.Passages != 1 {
+	if gotHdr.Format != "liseur-narrate" || gotHdr.Version != 1 || gotHdr.Alignment.Passages != 1 {
 		t.Fatalf("unexpected header: %+v", gotHdr)
 	}
 	readHdr, readPassages, err := Read(outPath)
@@ -93,7 +93,7 @@ func TestPublishRoundTrip(t *testing.T) {
 
 func TestPublishAttachesTrailingPassagePastLastChunkEnd(t *testing.T) {
 	dir := t.TempDir()
-	outPath := filepath.Join(dir, "trailing.transcribe")
+	outPath := filepath.Join(dir, "trailing.narrate")
 	hdr := Header{
 		AudioSHA256:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		EPUBSHA256:   "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",

@@ -10,23 +10,23 @@ scripts/setup ort       # installs ONNX Runtime only (models download on demand)
 scripts/setup model it es  # pre-downloads specific language packs
 ```
 
-Files are cached under `${XDG_CACHE_HOME:-~/.cache}/liseur-transcribe`:
+Files are cached under `${XDG_CACHE_HOME:-~/.cache}/liseur-narrate`:
 - `ort/libonnxruntime.so`
 - `models/quartznet15x5-<lang>/{model.onnx,vocab.txt,config.json}`
 
 ## Server
 
 ```sh
-liseur-transcribe serve [flags]
+liseur-narrate serve [flags]
 ```
 
 Flags:
 
 - `--bind` (default `127.0.0.1`): TCP address to bind (`0.0.0.0` in containers)
 - `--port` (default `8765`): TCP port
-- `--socket` (default `$XDG_RUNTIME_DIR/liseur-transcribe.sock` or `~/.local/share/liseur-transcribe.sock`): Unix socket for `/jobs/local`
-- `--data-dir` (default `~/.local/share/liseur-transcribe/jobs`): Persistent job and checkpoint directory
-- `--cache-dir` (default `~/.cache/liseur-transcribe`): Persistent QuartzNet model cache directory
+- `--socket` (default `$XDG_RUNTIME_DIR/liseur-narrate.sock` or `~/.local/share/liseur-narrate.sock`): Unix socket for `/jobs/local`
+- `--data-dir` (default `~/.local/share/liseur-narrate/jobs`): Persistent job and checkpoint directory
+- `--cache-dir` (default `~/.cache/liseur-narrate`): Persistent QuartzNet model cache directory
 - `--model-dir` (optional, env `LISEUR_MODEL_DIR`): Override with a single pre-mounted model directory
 - `--ort-lib` (optional, env `LISEUR_ORT_LIB`): Path to `libonnxruntime.so`
 - `--threads` (default half logical CPUs): ONNX Runtime intra-op CPU threads
@@ -72,7 +72,7 @@ leave less than 1 GiB free on the data disk.
 `GET /jobs/{id}/result?format=epub` returns a standalone EPUB 3 with
 word-level media overlays and the recording embedded, so the book plays
 read-along in Liseur, Thorium and other EPUB 3 readers without this server
-or the `.transcribe` file:
+or the `.narrate` file:
 
 ```sh
 curl -fS 'http://127.0.0.1:8765/jobs/<id>/result?format=epub&wait=1' -o Book-narrated.epub

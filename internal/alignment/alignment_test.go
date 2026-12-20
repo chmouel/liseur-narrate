@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/epub"
 )
 
 // makeSyntheticEmissions creates deterministic CTC log-probabilities where each

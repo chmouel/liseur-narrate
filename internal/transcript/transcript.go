@@ -9,12 +9,12 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/chmouel/liseur-transcribe/internal/alignment"
-	"github.com/chmouel/liseur-transcribe/internal/audio"
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/alignment"
+	"github.com/chmouel/liseur-narrate/internal/audio"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
 )
 
-// Header is the first JSON line of a .transcribe v1 file.
+// Header is the first JSON line of a .narrate v1 file.
 type Header struct {
 	Format       string             `json:"format"`
 	Version      int                `json:"version"`
@@ -28,7 +28,7 @@ type Header struct {
 	Alignment    *alignment.Summary `json:"alignment,omitempty"`
 }
 
-// ChunkLine is one subsequent JSON line in a .transcribe v1 file.
+// ChunkLine is one subsequent JSON line in a .narrate v1 file.
 type ChunkLine struct {
 	StartMS  int64                      `json:"start_ms"`
 	EndMS    int64                      `json:"end_ms"`
@@ -37,10 +37,10 @@ type ChunkLine struct {
 	Passages []alignment.AlignedPassage `json:"passages"`
 }
 
-// Publish atomically writes a complete .transcribe v1 JSONL file to outputPath.
+// Publish atomically writes a complete .narrate v1 JSONL file to outputPath.
 // Passages are attached to the chunk whose [StartMS, EndMS) contains passage.StartMS.
 func Publish(header Header, chunks []ChunkLine, passages []alignment.AlignedPassage, outputPath string) error {
-	header.Format = "liseur-transcribe"
+	header.Format = "liseur-narrate"
 	header.Version = 1
 	if header.Chapters == nil {
 		header.Chapters = []audio.Chapter{}
@@ -50,7 +50,7 @@ func Publish(header Header, chunks []ChunkLine, passages []alignment.AlignedPass
 	}
 
 	dir := filepath.Dir(outputPath)
-	tmp, err := os.CreateTemp(dir, ".transcribe-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".narrate-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp transcript: %w", err)
 	}
@@ -111,7 +111,7 @@ func Publish(header Header, chunks []ChunkLine, passages []alignment.AlignedPass
 	return nil
 }
 
-// ReadHeader reads only the first JSON line (Header) from a .transcribe file.
+// ReadHeader reads only the first JSON line (Header) from a .narrate file.
 func ReadHeader(path string) (Header, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -133,7 +133,7 @@ func ReadHeader(path string) (Header, error) {
 	return h, nil
 }
 
-// Read returns the header and every aligned passage of a .transcribe file,
+// Read returns the header and every aligned passage of a .narrate file,
 // in file order.
 func Read(path string) (Header, []alignment.AlignedPassage, error) {
 	f, err := os.Open(path)
@@ -146,7 +146,7 @@ func Read(path string) (Header, []alignment.AlignedPassage, error) {
 	if err := dec.Decode(&h); err != nil {
 		return Header{}, nil, fmt.Errorf("read transcript header: %w", err)
 	}
-	if h.Format != "liseur-transcribe" || h.Version != 1 {
+	if h.Format != "liseur-narrate" || h.Version != 1 {
 		return Header{}, nil, fmt.Errorf("unsupported transcript format %q v%d", h.Format, h.Version)
 	}
 	var passages []alignment.AlignedPassage

@@ -1,10 +1,13 @@
-# liseur-transcribe
+<p align="center"><img src="docs/brand/icon.png" alt="" width="128" height="128"></p>
+
+# liseur-narrate
 
 Native Go QuartzNet CTC forced alignment server powered by ONNX Runtime.
 Matches an audiobook (`.m4b` or ordered `.mp3`/`.ogg`/`.opus` tracks) directly
-to its EPUB and emits `.transcribe` v1 word and passage timings compatible with
-[Liseur Sync](https://github.com/chmouel/liseur-sync). Both originals remain
-intact. Read [why Liseur keeps them separate](https://chmouel.github.io/liseur-sync/transcribe/#why-separate).
+to its EPUB and emits `.narrate` v1 word and passage timings compatible with
+[Liseur Sync](https://github.com/chmouel/liseur-sync), or a standalone EPUB 3
+that plays read-along with word highlighting. Both originals remain
+intact. Read [why Liseur keeps them separate](https://chmouel.github.io/liseur-sync/narrate/#why-separate).
 
 ## Install and run
 
@@ -13,23 +16,23 @@ No Python or Node.js runtime is required.
 
 ```sh
 scripts/setup ort        # downloads ONNX Runtime shared library
-go build -o liseur-transcribe ./cmd/liseur-transcribe
-./liseur-transcribe serve --bind 127.0.0.1 --port 8765
+go build -o liseur-narrate ./cmd/liseur-narrate
+./liseur-narrate serve --bind 127.0.0.1 --port 8765
 ```
 
 Language models (~76 MB each) are downloaded on demand on first use with
 SHA-256 verification and cached persistently under
-`${XDG_CACHE_HOME:-~/.cache}/liseur-transcribe/models/quartznet15x5-<lang>/`.
+`${XDG_CACHE_HOME:-~/.cache}/liseur-narrate/models/quartznet15x5-<lang>/`.
 To pre-download French and English ahead of time, run `scripts/setup`.
 
-Submit a book and wait for the `.transcribe` v1 output:
+Submit a book and wait for the `.narrate` v1 output:
 
 ```sh
 curl -fS \
   -F 'm4b=@Book.m4b' \
   -F 'epub=@Book.epub' \
   'http://127.0.0.1:8765/jobs?language=fr&wait=1' \
-  -o Book.transcribe
+  -o Book.narrate
 ```
 
 Add `?format=epub` to the result URL to download a standalone EPUB 3 with
@@ -45,13 +48,13 @@ The easiest way to run it. You need Docker with the Compose plugin and nothing
 else: FFmpeg and ONNX Runtime are in the image.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/chmouel/liseur-transcribe/main/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/chmouel/liseur-narrate/main/compose.yaml
 docker compose up -d
 curl http://127.0.0.1:8765/healthz   # should answer ok
 ```
 
 The first job for a language downloads its model (~76 MB) into the
-`transcribe-models` volume. Jobs and checkpoints live in `transcribe-data`, so
+`narrate-models` volume. Jobs and checkpoints live in `narrate-data`, so
 a restart resumes where it stopped.
 
 ### Use it from Liseur Sync
@@ -59,7 +62,7 @@ a restart resumes where it stopped.
 - **Sync's own Compose setup** already includes this service. You don't need to
   do anything.
 - **Another computer** (a faster desktop, say): start it with
-  `LISEUR_TRANSCRIBE_BIND=0.0.0.0 docker compose up -d`, then in Liseur Sync
+  `LISEUR_NARRATE_BIND=0.0.0.0 docker compose up -d`, then in Liseur Sync
   open **Settings → Administration → Transcription**, enter
   `http://that-computer:8765`, save and restart Sync. See the
   [Liseur Sync guide](https://github.com/chmouel/liseur-sync/blob/main/docs/deployment.md#transcription-server).
@@ -77,20 +80,20 @@ Until something pairs, the server stays open as before, so plain `curl` keeps
 working. Requests over the Unix socket never need the token.
 
 To pair with a different client, stop the server, delete the `pairing-token`
-file from the jobs folder (`/data/liseur-transcribe/jobs/` in Docker,
-`~/.local/share/liseur-transcribe/jobs/` otherwise) and start it again.
+file from the jobs folder (`/data/liseur-narrate/jobs/` in Docker,
+`~/.local/share/liseur-narrate/jobs/` otherwise) and start it again.
 
 ### Without Compose
 
 ```sh
 docker run --rm -p 127.0.0.1:8765:8765 \
-  -v transcribe-data:/data \
-  -v transcribe-models:/data/cache/liseur-transcribe \
-  ghcr.io/chmouel/liseur-transcribe:latest serve --bind 0.0.0.0 --port 8765
+  -v narrate-data:/data \
+  -v narrate-models:/data/cache/liseur-narrate \
+  ghcr.io/chmouel/liseur-narrate:latest serve --bind 0.0.0.0 --port 8765
 ```
 
 Set `-e LISEUR_ALLOW_DOWNLOAD=0` with pre-populated models in
-`/data/cache/liseur-transcribe/models/` (or `-e LISEUR_MODEL_DIR=/model`) to run
+`/data/cache/liseur-narrate/models/` (or `-e LISEUR_MODEL_DIR=/model`) to run
 completely offline.
 
 ## Acoustic models
@@ -106,7 +109,7 @@ time):
 - Additional Storyteller QuartzNet 15×5 packs registered with verified SHA-256 checksums: `ar`, `ca`, `de`, `fo`, `hy`, `is`, `ja`, `kk`, `mt`, `pl`, `pt`, `ru`, `zh`.
 
 See [docs/DESIGN.md](docs/DESIGN.md) for verified tensor contracts, language
-precedence, and the `.transcribe` v1 format, and [docs/USAGE.md](docs/USAGE.md)
+precedence, and the `.narrate` v1 format, and [docs/USAGE.md](docs/USAGE.md)
 for server flags and API usage.
 
 ## License

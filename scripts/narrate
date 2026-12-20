@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Align an EPUB with its recording on a liseur-transcribe server and
+# Align an EPUB with its recording on a liseur-narrate server and
 # download the narrated EPUB 3 (word-level media overlays).
 #
 # Usage:
@@ -14,9 +14,9 @@
 # --epub-root and --audio-root.
 #
 # Options:
-#   -s, --server URL      server base URL ($LISEUR_TRANSCRIBE_URL,
+#   -s, --server URL      server base URL ($LISEUR_NARRATE_URL,
 #                         default http://127.0.0.1:8765)
-#   -t, --token TOKEN     pairing token ($LISEUR_TRANSCRIBE_TOKEN)
+#   -t, --token TOKEN     pairing token ($LISEUR_NARRATE_TOKEN)
 #       --token-file F    read the pairing token from F
 #   -l, --language CODE   language hint such as fr or en (server default)
 #   -o, --output PATH     output file or directory (default: ./<epub
@@ -32,8 +32,8 @@
 #
 # Once a client has paired with the server, TCP requests need its token.
 # Liseur Sync keeps it in its database, for example:
-#   LISEUR_TRANSCRIBE_TOKEN=$(sudo -u postgres psql -d liseur_sync -Atc \
-#     "select token from transcribe_pairings where url = 'http://host:8765'")
+#   LISEUR_NARRATE_TOKEN=$(sudo -u postgres psql -d liseur_sync -Atc \
+#     "select token from narrate_pairings where url = 'http://host:8765'")
 set -euo pipefail
 
 TRACK_EXT='mp3|ogg|opus'
@@ -43,8 +43,8 @@ usage() { sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"; }
 die() { printf 'narrate: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*" >&2; }
 
-server=${LISEUR_TRANSCRIBE_URL:-http://127.0.0.1:8765}
-token=${LISEUR_TRANSCRIBE_TOKEN:-}
+server=${LISEUR_NARRATE_URL:-http://127.0.0.1:8765}
+token=${LISEUR_NARRATE_TOKEN:-}
 epub_root=${LISEUR_EPUB_ROOT:-.}
 audio_root=${LISEUR_AUDIO_ROOT:-.}
 language='' output='' job='' dry_run='' no_wait='' convert='' name=''
@@ -99,17 +99,17 @@ api_error() {
         [.error_code, .error] | map(select(. != null and . != "")) | join(": ")
         else empty end' <<<"$body" 2>/dev/null) || msg=''
     if [[ $status == 401 ]]; then
-        msg="${msg:-unauthorized}; pass the pairing token with --token or LISEUR_TRANSCRIBE_TOKEN"
+        msg="${msg:-unauthorized}; pass the pairing token with --token or LISEUR_NARRATE_TOKEN"
     fi
     printf 'HTTP %s%s' "$status" "${msg:+ ($msg)}"
 }
 
 check_server() {
     api GET /healthz || die "cannot reach $server"
-    jq -e '.service == "liseur-transcribe"' <<<"$body" >/dev/null 2>&1 ||
-        die "$server does not look like liseur-transcribe"
+    jq -e '.service == "liseur-narrate"' <<<"$body" >/dev/null 2>&1 ||
+        die "$server does not look like liseur-narrate"
     if [[ -z $token ]] && jq -e '.paired' <<<"$body" >/dev/null; then
-        die "server is paired; pass its token with --token or LISEUR_TRANSCRIBE_TOKEN"
+        die "server is paired; pass its token with --token or LISEUR_NARRATE_TOKEN"
     fi
     max_upload=$(jq -r '.max_upload_bytes // 0' <<<"$body")
     # Learn about a wrong token now rather than after a long upload.

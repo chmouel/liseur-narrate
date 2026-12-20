@@ -1,7 +1,7 @@
 .PHONY: build deploy
 
 build:
-	go build -o bin/liseur-transcribe ./cmd/liseur-transcribe
+	go build -o bin/liseur-narrate ./cmd/liseur-narrate
 
 deploy: build
-	systemctl --user restart liseur-transcribe
+	systemctl --user restart liseur-narrate

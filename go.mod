@@ -1,4 +1,4 @@
-module github.com/chmouel/liseur-transcribe
+module github.com/chmouel/liseur-narrate
 
 go 1.26.0
 

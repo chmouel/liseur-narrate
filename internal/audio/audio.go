@@ -134,7 +134,7 @@ func fileSHA256Bytes(filePath string) ([]byte, error) {
 }
 
 // Describe probes the recording and computes its digest, duration, and chapter metadata.
-// Multi-track digest matches liseur-transcribe v1: SHA-256 over the ordered concatenation
+// Multi-track digest matches liseur-narrate v1: SHA-256 over the ordered concatenation
 // of the raw 32-byte SHA-256 digests of each track.
 func Describe(ctx context.Context, src Source) (Metadata, error) {
 	if src.IsTracks() {

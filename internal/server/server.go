@@ -21,10 +21,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
-	"github.com/chmouel/liseur-transcribe/internal/jobs"
-	"github.com/chmouel/liseur-transcribe/internal/mediaoverlay"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/jobs"
+	"github.com/chmouel/liseur-narrate/internal/mediaoverlay"
 )
 
 //go:embed openapi.yaml
@@ -51,7 +51,7 @@ func isUnixRequest(r *http.Request) bool {
 	return v
 }
 
-// Server implements the Liseur Transcribe v1 HTTP API using net/http.
+// Server implements the Liseur Narrate v1 HTTP API using net/http.
 type Server struct {
 	mgr *jobs.Manager
 	mux *http.ServeMux
@@ -124,7 +124,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		code = http.StatusServiceUnavailable
 	}
 	writeJSON(w, code, map[string]any{
-		"service":           "liseur-transcribe",
+		"service":           "liseur-narrate",
 		"api_version":       1,
 		"instance_id":       s.mgr.InstanceID(),
 		"transfers":         transfers,
@@ -595,7 +595,7 @@ func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, 
 					return
 				}
 				w.Header().Set("Content-Type", "application/octet-stream")
-				w.Header().Set("Content-Disposition", `attachment; filename="book.transcribe"`)
+				w.Header().Set("Content-Disposition", `attachment; filename="book.narrate"`)
 				w.Header().Set("Location", "/jobs/"+snap.ID)
 				w.Header().Set("Cache-Control", "no-store")
 				http.ServeFile(w, r, s.mgr.ResultPath(snap.ID))
@@ -665,8 +665,8 @@ func (s *Server) serveNarrated(w http.ResponseWriter, r *http.Request, id string
 // parseFormat validates the optional format query parameter.
 func parseFormat(r *http.Request) (string, error) {
 	format := r.URL.Query().Get("format")
-	if format != "" && format != "transcribe" && format != "epub" {
-		return "", errors.New("format must be transcribe or epub")
+	if format != "" && format != "narrate" && format != "epub" {
+		return "", errors.New("format must be narrate or epub")
 	}
 	return format, nil
 }

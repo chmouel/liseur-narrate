@@ -18,9 +18,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/chmouel/liseur-transcribe/internal/alignment"
-	"github.com/chmouel/liseur-transcribe/internal/audio"
-	"github.com/chmouel/liseur-transcribe/internal/transcript"
+	"github.com/chmouel/liseur-narrate/internal/alignment"
+	"github.com/chmouel/liseur-narrate/internal/audio"
+	"github.com/chmouel/liseur-narrate/internal/transcript"
 )
 
 const (
@@ -188,9 +188,9 @@ func (m *Manager) JobDir(id string) string {
 	return filepath.Join(m.cfg.DataDir, "job-"+id)
 }
 
-// ResultPath returns the path to a job's completed book.transcribe file.
+// ResultPath returns the path to a job's completed book.narrate file.
 func (m *Manager) ResultPath(id string) string {
-	return filepath.Join(m.JobDir(id), "book.transcribe")
+	return filepath.Join(m.JobDir(id), "book.narrate")
 }
 
 // Start locks the data directory, restores persisted jobs, cleans up expired ones,

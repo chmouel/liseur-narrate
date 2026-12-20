@@ -1,6 +1,6 @@
-*.transcribe
-*.transcribe.part
+*.narrate
+*.narrate.part
 dist/
-/liseur-transcribe
+/liseur-narrate
 /bin
 tmp/

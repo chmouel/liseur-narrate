@@ -2,7 +2,7 @@
 
 ## Architecture
 
-`liseur-transcribe` v2 is a native Go HTTP server (`net/http`) executing a
+`liseur-narrate` v2 is a native Go HTTP server (`net/http`) executing a
 single CTC forced alignment pipeline powered by Storyteller's QuartzNet 15×5
 FP32 ONNX exports via ONNX Runtime (`github.com/yalue/onnxruntime_go`) and
 FFmpeg/ffprobe:
@@ -19,13 +19,13 @@ EPUB extraction (HTML5 + NFC + UTF-16 offsets)
   → Bounded-region CTC Viterbi forced alignment (~2,000 chars/region)
   → Word & passage timestamp assembly (canonical EPUB quotes, UTF-16 offsets)
   → Independent quality & mismatch validation
-  → Atomic .transcribe v1 JSON Lines output
+  → Atomic .narrate v1 JSON Lines output
 ```
 
 ## The EPUB, audio and timing map
 
-The EPUB and recording are read-only inputs. Transcribe writes a separate
-`.transcribe` v1 JSON Lines file: its header identifies the EPUB and recording,
+The EPUB and recording are read-only inputs. liseur-narrate writes a separate
+`.narrate` v1 JSON Lines file: its header identifies the EPUB and recording,
 and its passages connect places in the EPUB text to times in the audio. It does
 not rewrite the EPUB or package the recording inside it. Sync checks the map
 against the current edition and available recording details before using it. A
@@ -46,7 +46,7 @@ overlay exactly once. Multiple tracks stay separate audio files on the
 recording clock.
 
 For the user-facing explanation, see the
-[Liseur Sync Transcribe guide](https://chmouel.github.io/liseur-sync/transcribe/#why-separate).
+[Liseur Sync Narrate guide](https://chmouel.github.io/liseur-sync/narrate/#why-separate).
 
 ## Verified QuartzNet 15×5 ONNX Contract
 

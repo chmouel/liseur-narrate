@@ -1,6 +1,6 @@
 openapi: 3.1.0
 info:
-  title: Liseur Transcribe
+  title: Liseur Narrate
   version: 1.0.0
   description: |
     Align an audiobook with its EPUB on a trusted network. There is no TLS.
@@ -201,11 +201,11 @@ paths:
         - $ref: '#/components/parameters/Wait'
         - name: format
           in: query
-          schema: { type: string, enum: [transcribe, epub], default: transcribe }
+          schema: { type: string, enum: [narrate, epub], default: narrate }
       responses:
         '401': { $ref: '#/components/responses/Error' }
         '200':
-          description: The .transcribe file, or the narrated EPUB with format=epub
+          description: The .narrate file, or the narrated EPUB with format=epub
           headers:
             Location:
               schema: { type: string }
@@ -278,7 +278,7 @@ components:
             type: object
             required: [service, api_version, instance_id, transfers, status, busy, queued, max_upload_bytes, retention_seconds, paired]
             properties:
-              service: { type: string, const: liseur-transcribe }
+              service: { type: string, const: liseur-narrate }
               api_version: { type: integer, const: 1 }
               instance_id: { type: string }
               transfers: { type: array, items: { type: string, enum: [upload, local, tracks] } }
@@ -303,7 +303,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Job' }
     Transcript:
-      description: UTF-8 .transcribe file with one JSON object per line
+      description: UTF-8 .narrate file with one JSON object per line
       headers:
         Location:
           schema: { type: string }

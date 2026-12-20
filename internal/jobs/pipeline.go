@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/chmouel/liseur-transcribe/internal/alignment"
-	"github.com/chmouel/liseur-transcribe/internal/audio"
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
-	"github.com/chmouel/liseur-transcribe/internal/transcript"
+	"github.com/chmouel/liseur-narrate/internal/alignment"
+	"github.com/chmouel/liseur-narrate/internal/audio"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/transcript"
 )
 
 // EmissionEngine is the acoustic CTC emission backend (*ctc.Emitter in production).
@@ -92,7 +92,7 @@ type FileVersion struct {
 }
 
 // RunPipeline executes the full CTC forced alignment pipeline with checkpointing,
-// early mismatch detection, pause/cancellation support, and .transcribe v1 publishing.
+// early mismatch detection, pause/cancellation support, and .narrate v1 publishing.
 func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, int64, error) {
 	jobStarted := time.Now()
 	if cfg.ChunkSeconds < 10 || cfg.ChunkSeconds > 300 {

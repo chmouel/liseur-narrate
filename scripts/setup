@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/liseur-transcribe"
+CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/liseur-narrate"
 ORT_DIR="${LISEUR_ORT_DIR:-$CACHE_ROOT/ort}"
 ORT_VERSION="${ORT_VERSION:-1.32.0}"
 

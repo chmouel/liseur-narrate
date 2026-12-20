@@ -65,7 +65,7 @@ func discoverORTLib() string {
 			cache = filepath.Join(home, ".cache")
 		}
 		candidates = append(candidates,
-			filepath.Join(cache, "liseur-transcribe", "ort", "libonnxruntime.so"),
+			filepath.Join(cache, "liseur-narrate", "ort", "libonnxruntime.so"),
 		)
 	}
 	candidates = append(candidates,

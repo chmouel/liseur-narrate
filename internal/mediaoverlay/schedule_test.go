@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/chmouel/liseur-transcribe/internal/alignment"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/alignment"
+	"github.com/chmouel/liseur-narrate/internal/epub"
 )
 
 func chapter(t *testing.T, href, body string) Chapter {

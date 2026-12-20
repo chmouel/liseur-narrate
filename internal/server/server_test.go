@@ -21,11 +21,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
-	"github.com/chmouel/liseur-transcribe/internal/jobs"
-	"github.com/chmouel/liseur-transcribe/internal/server"
-	"github.com/chmouel/liseur-transcribe/internal/transcript"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/jobs"
+	"github.com/chmouel/liseur-narrate/internal/server"
+	"github.com/chmouel/liseur-narrate/internal/transcript"
 )
 
 type fakeEngine struct {
@@ -202,7 +202,7 @@ func TestHTTPContractUploadPauseRestartAndMismatch(t *testing.T) {
 	var health map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&health)
 	resp.Body.Close()
-	if resp.StatusCode != 200 || health["service"] != "liseur-transcribe" || health["api_version"] != float64(1) || health["status"] != "ok" {
+	if resp.StatusCode != 200 || health["service"] != "liseur-narrate" || health["api_version"] != float64(1) || health["status"] != "ok" {
 		t.Fatalf("unexpected healthz: %d %+v", resp.StatusCode, health)
 	}
 
@@ -264,7 +264,7 @@ func TestHTTPContractUploadPauseRestartAndMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	epubSum := sha256.Sum256(epubBytes)
-	if hdr.Format != "liseur-transcribe" || hdr.Version != 1 || hdr.EPUBSHA256 != hex.EncodeToString(epubSum[:]) {
+	if hdr.Format != "liseur-narrate" || hdr.Version != 1 || hdr.EPUBSHA256 != hex.EncodeToString(epubSum[:]) {
 		t.Fatalf("unexpected header: %+v", hdr)
 	}
 	if hdr.Alignment == nil || hdr.Alignment.Passages != 1 {

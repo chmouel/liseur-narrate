@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
-	"github.com/chmouel/liseur-transcribe/internal/jobs"
-	"github.com/chmouel/liseur-transcribe/internal/server"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/jobs"
+	"github.com/chmouel/liseur-narrate/internal/server"
 )
 
 const narratedText = "The rain had stopped and the sky was clear."
@@ -197,7 +197,7 @@ func TestNarratedEPUBDownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.StatusCode != 200 || !strings.HasPrefix(string(b), `{"format":"liseur-transcribe"`) {
+	if resp.StatusCode != 200 || !strings.HasPrefix(string(b), `{"format":"liseur-narrate"`) {
 		t.Fatalf("transcript: %d %.60s", resp.StatusCode, b)
 	}
 }

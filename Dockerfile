@@ -40,7 +40,7 @@ COPY cmd/ cmd/
 COPY internal/ internal/
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/liseur-transcribe ./cmd/liseur-transcribe
+    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o /out/liseur-narrate ./cmd/liseur-narrate
 
 
 # Runtime image: Go binary + ONNX Runtime shared library + static FFmpeg/ffprobe.
@@ -66,11 +66,11 @@ RUN case "${TARGETARCH}" in \
  && ldconfig
 
 COPY --from=ffmpeg /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
-COPY --from=builder /out/liseur-transcribe /usr/local/bin/liseur-transcribe
-COPY scripts/setup /usr/local/bin/liseur-transcribe-setup
+COPY --from=builder /out/liseur-narrate /usr/local/bin/liseur-narrate
+COPY scripts/setup /usr/local/bin/liseur-narrate-setup
 COPY scripts/container-entrypoint.sh /usr/local/bin/container-entrypoint
 
-RUN chmod 0755 /usr/local/bin/liseur-transcribe /usr/local/bin/liseur-transcribe-setup /usr/local/bin/container-entrypoint \
+RUN chmod 0755 /usr/local/bin/liseur-narrate /usr/local/bin/liseur-narrate-setup /usr/local/bin/container-entrypoint \
  && mkdir -p /data/cache /data/jobs
 
 ENV HOME=/data \

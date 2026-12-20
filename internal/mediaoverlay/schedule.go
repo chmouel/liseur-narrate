@@ -1,5 +1,5 @@
 // Package mediaoverlay builds EPUB 3 Media Overlays from a completed
-// .transcribe alignment and the original EPUB and recording.
+// .narrate alignment and the original EPUB and recording.
 package mediaoverlay
 
 import (
@@ -9,8 +9,8 @@ import (
 	"unicode"
 	"unicode/utf16"
 
-	"github.com/chmouel/liseur-transcribe/internal/alignment"
-	"github.com/chmouel/liseur-transcribe/internal/epub"
+	"github.com/chmouel/liseur-narrate/internal/alignment"
+	"github.com/chmouel/liseur-narrate/internal/epub"
 )
 
 // MaxJoinGapMS is the longest silence folded into the preceding word's clip.

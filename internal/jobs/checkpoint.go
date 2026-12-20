@@ -6,7 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/chmouel/liseur-transcribe/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/ctc"
 )
 
 const preprocessingVersion = 1
