@@ -78,6 +78,22 @@ or the `.transcribe` file:
 curl -fS 'http://127.0.0.1:8765/jobs/<id>/result?format=epub&wait=1' -o Book-narrated.epub
 ```
 
+`scripts/narrate` does the whole round trip from the command line: it uploads
+the book and recording, follows the job and downloads the narrated EPUB into
+the current directory.
+
+```sh
+scripts/narrate Book.epub Book.m4b              # or a directory of .mp3/.ogg/.opus tracks
+scripts/narrate -l fr -o out/ Book.epub tracks/
+scripts/narrate -s http://host:8765 -t "$TOKEN" Book.epub Book.m4b
+scripts/narrate -j <id>                         # follow or re-download an existing job
+```
+
+It refuses books the export would reject (EPUB 2, encrypted, fixed-layout,
+already narrated) before uploading; `--convert` turns EPUB 2 into EPUB 3 with
+calibre's `ebook-convert` first. Without arguments it picks both files with
+`fzf` from the current directory. See `scripts/narrate --help`.
+
 The first request builds it from the job's original EPUB, recording and
 transcript; later requests reuse it until the job expires. Building never
 reruns alignment and never changes the originals. AAC (M4B), MP3 and Opus
