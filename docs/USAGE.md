@@ -90,8 +90,9 @@ scripts/narrate -j <id>                         # follow or re-download an exist
 ```
 
 It refuses books the export would reject (EPUB 2, encrypted, fixed-layout,
-already narrated) before uploading; `--convert` turns EPUB 2 into EPUB 3 with
-calibre's `ebook-convert` first. Without arguments it picks both files with
+already narrated) before uploading. For an EPUB 2 book it offers to convert a
+copy to EPUB 3 with calibre's `ebook-convert`; `--convert` does that without
+asking. Without arguments it picks both files with
 `fzf` from the current directory. See `scripts/narrate --help`.
 
 The first request builds it from the job's original EPUB, recording and

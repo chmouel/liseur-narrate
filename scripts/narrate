@@ -23,7 +23,8 @@
 #                         name>-narrated.epub)
 #   -j, --job ID          wait for and download an existing job
 #   -c, --convert         convert EPUB 2 books to EPUB 3 with calibre's
-#                         ebook-convert before uploading
+#                         ebook-convert without asking (on a terminal,
+#                         the script offers to otherwise)
 #   -n, --dry-run         print the curl commands instead of running them
 #       --no-wait         submit, print the job id and exit
 #       --epub-root DIR   where to pick EPUBs from ($LISEUR_EPUB_ROOT, .)
@@ -132,7 +133,16 @@ check_epub() {
     pkg=$(unzip -p "$1" "$opf" 2>/dev/null | tr '\n' ' ')
     [[ -n $pkg ]] || die "$1: cannot read $opf"
     if [[ ! $pkg =~ \<([a-z]+:)?package[^\>]*version=[\"\']3 ]]; then
+        [[ -n $dry_run ]] && die "$1 is not EPUB 3; convert it first, or run without --dry-run"
         [[ -n $convert ]] && return 3
+        if [[ -t 0 && -t 2 ]] && command -v ebook-convert >/dev/null; then
+            local answer
+            read -rp "$(basename "$1") is EPUB 2 and the server only narrates EPUB 3. Convert a copy with calibre first? [Y/n] " answer
+            if [[ -z $answer || $answer == [Yy]* ]]; then
+                convert=1
+                return 3
+            fi
+        fi
         die "$1 is not EPUB 3; pass --convert to convert it with calibre's ebook-convert"
     fi
     [[ ! $pkg =~ rendition:layout[\"\'][^\<]*\>[[:space:]]*pre-paginated ]] ||
@@ -195,6 +205,22 @@ download() {
     printf '%s\n' "$file"
 }
 
+# Finished jobs keep the uploaded book, recording and transcript on the
+# server until they expire, which adds up for long audiobooks.
+offer_delete() {
+    local id=$1 answer
+    [[ -t 0 && -t 2 ]] || return 0
+    read -rp "Delete job $id and its uploaded files from the server? The narrated EPUB is saved here, but it cannot be downloaded again. [Y/n] " answer
+    [[ -z $answer || $answer == [Yy]* ]] || return 0
+    if ! api DELETE "/jobs/$id"; then
+        note "could not reach $server; the job stays until it expires"
+    elif [[ $status == 204 ]]; then
+        note "job $id deleted from the server"
+    else
+        note "could not delete job $id: $(api_error "$body")"
+    fi
+}
+
 output_for() {
     local name=$1
     if [[ -z $output ]]; then
@@ -211,6 +237,7 @@ if [[ -n $job ]]; then
     check_server
     wait_for "$job"
     download "$job" "$(output_for "$job")"
+    offer_delete "$job"
     exit
 fi
 
@@ -240,7 +267,7 @@ audio=("${args[@]:1}")
 [[ -f $epub && -r $epub ]] || die "cannot read EPUB $epub"
 [[ $(head -c 4 "$epub" | od -An -tx1 | tr -d ' ') == 504b0304 ]] || die "$epub is not an EPUB (zip) file"
 check_epub "$epub" || {
-    # Status 3: EPUB 2 with --convert.
+    # Status 3: EPUB 2, conversion requested or accepted.
     command -v ebook-convert >/dev/null || die "--convert needs calibre's ebook-convert"
     tmp=$(mktemp -d)
     cleanup+=("$tmp")
@@ -249,7 +276,8 @@ check_epub "$epub" || {
         { tail -5 "$tmp/convert.log" >&2; die "ebook-convert failed"; }
     name=$(basename "$epub")
     epub=$tmp/book.epub
-    check_epub "$epub"
+    convert=''
+    check_epub "$epub" || die "ebook-convert did not produce an EPUB 3"
 }
 
 ext_of() { local e=${1##*.}; printf '%s' "${e,,}"; }
@@ -328,3 +356,4 @@ if [[ -n $no_wait ]]; then
 fi
 wait_for "$id"
 download "$id" "$file"
+offer_delete "$id"

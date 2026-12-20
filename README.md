@@ -71,8 +71,9 @@ scripts/narrate Book.epub Book.m4b
 scripts/narrate -l fr Book.epub tracks/
 ```
 
-It stops before uploading anything the export would reject. Use `--convert`
-to turn an EPUB 2 into EPUB 3 with calibre's `ebook-convert` first. Run
+It stops before uploading anything the export would reject. Given an EPUB 2
+book, it offers to convert a copy to EPUB 3 with calibre's `ebook-convert`
+first; `--convert` says yes up front, for scripts. Run
 `scripts/narrate --help` for the other options.
 
 With plain curl, ask for the `.narrate` file:
