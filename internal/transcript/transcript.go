@@ -3,7 +3,9 @@ package transcript
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -129,6 +131,39 @@ func ReadHeader(path string) (Header, error) {
 		return Header{}, err
 	}
 	return h, nil
+}
+
+// Read returns the header and every aligned passage of a .transcribe file,
+// in file order.
+func Read(path string) (Header, []alignment.AlignedPassage, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Header{}, nil, err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 256*1024))
+	var h Header
+	if err := dec.Decode(&h); err != nil {
+		return Header{}, nil, fmt.Errorf("read transcript header: %w", err)
+	}
+	if h.Format != "liseur-transcribe" || h.Version != 1 {
+		return Header{}, nil, fmt.Errorf("unsupported transcript format %q v%d", h.Format, h.Version)
+	}
+	var passages []alignment.AlignedPassage
+	for {
+		var ch struct {
+			Passages []alignment.AlignedPassage `json:"passages"`
+		}
+		err := dec.Decode(&ch)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return Header{}, nil, fmt.Errorf("read transcript chunk: %w", err)
+		}
+		passages = append(passages, ch.Passages...)
+	}
+	return h, passages, nil
 }
 
 func writeJSONLine(w *bufio.Writer, v any) error {

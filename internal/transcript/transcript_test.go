@@ -58,6 +58,13 @@ func TestPublishRoundTrip(t *testing.T) {
 	if gotHdr.Format != "liseur-transcribe" || gotHdr.Version != 1 || gotHdr.Alignment.Passages != 1 {
 		t.Fatalf("unexpected header: %+v", gotHdr)
 	}
+	readHdr, readPassages, err := Read(outPath)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if readHdr.DurationMS != 4000 || len(readPassages) != 1 || readPassages[0].Words[0] != [4]int64{0, 8, 100, 600} {
+		t.Fatalf("Read: %+v %+v", readHdr, readPassages)
+	}
 
 	f, err := os.Open(outPath)
 	if err != nil {
