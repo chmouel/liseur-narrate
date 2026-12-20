@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -52,7 +53,7 @@ func TestCheckPairErrorsAndCancellationNotMisclassifiedAsMismatch(t *testing.T) 
 			return nil, nil
 		},
 	}
-	err = checkPair(t.Context(), missingSrc, meta, book, engOK, nil)
+	err = checkPair(t.Context(), PipelineConfig{Audio: missingSrc}, meta, book, engOK, nil)
 	if err == nil || errors.Is(err, alignment.ErrMismatch) {
 		t.Fatalf("missing audio in checkPair: got %v, want non-mismatch decode error", err)
 	}
@@ -74,7 +75,7 @@ func TestCheckPairErrorsAndCancellationNotMisclassifiedAsMismatch(t *testing.T) 
 			return nil, errBoom
 		},
 	}
-	err = checkPair(t.Context(), src, shortMeta, book, engFail, nil)
+	err = checkPair(t.Context(), PipelineConfig{Audio: src}, shortMeta, book, engFail, nil)
 	if !errors.Is(err, errBoom) {
 		t.Fatalf("inference error in checkPair: got %v, want %v", err, errBoom)
 	}
@@ -109,7 +110,7 @@ func TestCheckPairErrorsAndCancellationNotMisclassifiedAsMismatch(t *testing.T) 
 			}, nil
 		},
 	}
-	err = checkPair(t.Context(), src, shortMeta, book, engPartial, nil)
+	err = checkPair(t.Context(), PipelineConfig{Audio: src}, shortMeta, book, engPartial, nil)
 	if !errors.Is(err, errPartial) {
 		t.Fatalf("partial inference error in checkPair: got %v, want %v", err, errPartial)
 	}
@@ -123,8 +124,46 @@ func TestCheckPairErrorsAndCancellationNotMisclassifiedAsMismatch(t *testing.T) 
 			return nil, errors.New("interrupted")
 		},
 	}
-	err = checkPair(ctx, src, shortMeta, book, engCancel, nil)
+	err = checkPair(ctx, PipelineConfig{Audio: src}, shortMeta, book, engCancel, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled checkPair: got %v, want context.Canceled", err)
+	}
+}
+
+func TestOversizedReplayRemovedAsAUnit(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "emissions")
+	if err := SaveCheckpoint(dir, &CheckpointManifest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ChunkFilename(0)), make([]byte, 1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := trimReplay(dir, 1024); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("oversized replay directory still present: %v", err)
+	}
+}
+
+func TestCachedSampleInsideUnbrokenWord(t *testing.T) {
+	v := ctc.DefaultEnglishVocab()
+	const speech = "beforethewindowafter"
+	em := &ctc.Emissions{
+		StartMS: 1000, EndMS: 1000 + 20*int64(len(speech)), SampleRate: 16000, StrideSamples: 320,
+		Frames: len(speech), Vocab: v.Size(), Data: make([]float32, len(speech)*v.Size()),
+	}
+	for i, r := range speech {
+		id, _ := v.CharID(r)
+		em.Row(i)[id] = 1
+	}
+	dir := t.TempDir()
+	chunk := ChunkMeta{StartMS: em.StartMS, EndMS: em.EndMS, File: ChunkFilename(0), Words: ctc.GreedyDecodeWords(em, v, 8)}
+	if err := ctc.WriteEmissions(filepath.Join(dir, chunk.File), em); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cachedSample(dir, []ChunkMeta{chunk}, v, em.FrameStartMS(6), em.FrameStartMS(15))
+	if err != nil || got != "thewindow" {
+		t.Fatalf("cached sample = %q, %v, want only thewindow", got, err)
 	}
 }

@@ -2,6 +2,7 @@ package alignment
 
 import (
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/chmouel/liseur-transcribe/internal/ctc"
@@ -20,8 +21,10 @@ type GreedyPoint struct {
 // Anchor links an audio timestamp to a character offset in Book.NormChars.
 type Anchor struct {
 	TimeMS    int64
+	EndMS     int64
 	BookChar  int
 	GreedyIdx int
+	ambiguous bool
 }
 
 // Region is a bounded audio-to-text alignment window derived from reliable anchors.
@@ -35,8 +38,9 @@ type Region struct {
 
 // NGramIndex indexes globally unique character n-grams in Book.NormText.
 type NGramIndex struct {
-	N     int
-	Table map[string]int // ngram -> char offset, or -1 if non-unique
+	N       int
+	bookLen int
+	Table   map[string]int // ngram -> char offset, or -1 if non-unique
 }
 
 // BuildNGramIndex builds a unique character n-gram index over rune positions of normText.
@@ -54,7 +58,7 @@ func BuildNGramIndex(normText string, n int) *NGramIndex {
 			table[key] = i
 		}
 	}
-	return &NGramIndex{N: n, Table: table}
+	return &NGramIndex{N: n, bookLen: len(runes), Table: table}
 }
 
 func chooseNGramSize(bookLen int) int {
@@ -114,7 +118,7 @@ func GreedyPointsFromChunks(chunks []*ctc.Emissions, vocab *ctc.Vocab) []GreedyP
 // FindAnchors discovers candidate unique n-gram matches between greedy CTC output
 // and the EPUB, then filters outliers via monotonic LIS + piecewise RANSAC.
 func FindAnchors(idx *NGramIndex, greedy []GreedyPoint) []Anchor {
-	if len(greedy) < idx.N || idx == nil {
+	if idx == nil || len(greedy) < idx.N {
 		return nil
 	}
 	runes := make([]rune, len(greedy))
@@ -123,10 +127,15 @@ func FindAnchors(idx *NGramIndex, greedy []GreedyPoint) []Anchor {
 	}
 
 	var raw []Anchor
+	hits := make([]uint8, idx.bookLen)
 	for i := 0; i+idx.N <= len(runes); i++ {
 		if bookPos, ok := idx.Lookup(string(runes[i : i+idx.N])); ok {
+			if hits[bookPos] < 2 {
+				hits[bookPos]++
+			}
 			raw = append(raw, Anchor{
 				TimeMS:    greedy[i].TimeMS,
+				EndMS:     greedy[i+idx.N-1].EndMS,
 				BookChar:  bookPos,
 				GreedyIdx: i,
 			})
@@ -139,6 +148,9 @@ func FindAnchors(idx *NGramIndex, greedy []GreedyPoint) []Anchor {
 	// Step 1: Longest Increasing Subsequence on BookChar (ordered by TimeMS/GreedyIdx).
 	// This immediately discards repeated trailers or spurious out-of-order hits.
 	mono := monotonicChain(raw)
+	for i, a := range mono {
+		mono[i].ambiguous = hits[a.BookChar] > 1
+	}
 	if len(mono) <= 3 {
 		return mono
 	}
@@ -153,9 +165,9 @@ func monotonicChain(raw []Anchor) []Anchor {
 	if n == 0 {
 		return nil
 	}
-	ends := make([]int, 0, n)       // BookChar values of LIS tails
-	endIdx := make([]int, 0, n)     // index into raw
-	prev := make([]int, n)          // predecessor index in raw
+	ends := make([]int, 0, n)   // BookChar values of LIS tails
+	endIdx := make([]int, 0, n) // index into raw
+	prev := make([]int, n)      // predecessor index in raw
 	for i := range prev {
 		prev[i] = -1
 	}
@@ -354,7 +366,7 @@ func BuildRegions(book *epub.Book, anchors []Anchor, audioDurationMS int64, targ
 			startChar := a[i].BookChar
 			endChar := a[j].BookChar + 8 // include the n-gram itself
 			startMS := a[i].TimeMS
-			endMS := a[j].TimeMS + int64(math.Round(8.0/avgRate*1000.0))
+			endMS := max(a[j].EndMS, a[j].TimeMS+int64(math.Round(8.0/avgRate*1000.0)))
 
 			if i == 0 {
 				// Extrapolate backward to cover passage/chapter start before first anchor,
@@ -518,7 +530,12 @@ func estimateSpeakingRate(anchors []Anchor) float64 {
 		return 14.0
 	}
 	dt := float64(anchors[len(anchors)-1].TimeMS-anchors[0].TimeMS) / 1000.0
-	dc := float64(anchors[len(anchors)-1].BookChar - anchors[0].BookChar)
+	// Printed additions and omissions must not change the estimated pace
+	// at the edges of an otherwise identical recording.
+	dc := float64(anchors[len(anchors)-1].GreedyIdx - anchors[0].GreedyIdx)
+	if dc == 0 {
+		dc = float64(anchors[len(anchors)-1].BookChar - anchors[0].BookChar)
+	}
 	if dt <= 0.5 || dc <= 10 {
 		return 14.0
 	}
@@ -564,4 +581,106 @@ func snapToPassageEnd(book *epub.Book, charIdx int) int {
 	pIdx := book.NormChars[charIdx].PassageIdx
 	lastWord := book.Passages[pIdx].LastWord - 1
 	return book.Words[lastWord].LastChar
+}
+
+// A cross-passage hit can join extra narration to the next sentence.
+// Keep it for coarse localisation if either passage lacks its own hit.
+func passageAnchors(book *epub.Book, anchors []Anchor, n int) []Anchor {
+	passages := func(a Anchor) (int, int) {
+		return book.NormChars[a.BookChar].PassageIdx, book.NormChars[a.BookChar+n-1].PassageIdx
+	}
+	local := make([]bool, len(book.Passages))
+	for _, a := range anchors {
+		first, last := passages(a)
+		if !a.ambiguous && first == last {
+			local[first] = true
+		}
+	}
+	return slices.DeleteFunc(anchors, func(a Anchor) bool {
+		first, last := passages(a)
+		return first != last && local[first] && local[last]
+	})
+}
+
+// splitAtPassageEdges protects both sides of a discontinuity. Two cuts at
+// the same text offset can enclose extra audio; cuts at the same time can
+// enclose unspoken text. Neither interval needs a forced path.
+func splitAtPassageEdges(book *epub.Book, regions []Region, anchors []Anchor, greedy []GreedyPoint, n int) []Region {
+	var out []Region
+	for _, reg := range regions {
+		cut := func(c int, ms int64) {
+			if c < reg.StartChar || c > reg.EndChar || ms < reg.StartMS || ms > reg.EndMS {
+				return
+			}
+			if c > reg.StartChar && ms > reg.StartMS {
+				out = append(out, Region{StartChar: reg.StartChar, EndChar: c, StartMS: reg.StartMS, EndMS: ms})
+			}
+			reg.StartChar, reg.StartMS = c, ms
+		}
+		for len(anchors) > 0 && anchors[0].BookChar < reg.StartChar {
+			anchors = anchors[1:]
+		}
+		for len(anchors) > 0 && anchors[0].BookChar < reg.EndChar {
+			p := book.Passages[book.NormChars[anchors[0].BookChar].PassageIdx]
+			start := book.Words[p.FirstWord].FirstChar
+			end := book.Words[p.LastWord-1].LastChar
+			var first, last *Anchor
+			for len(anchors) > 0 && anchors[0].BookChar < min(end, reg.EndChar) {
+				a := &anchors[0]
+				anchors = anchors[1:]
+				if a.ambiguous || a.BookChar+n > min(end, reg.EndChar) {
+					continue
+				}
+				if first == nil {
+					first = a
+				}
+				last = a
+			}
+			// Require two non-overlapping hits, unique in both streams,
+			// agreeing on the approximate amount of intervening speech.
+			if first == nil {
+				continue
+			}
+			dc, dg := last.BookChar-first.BookChar, last.GreedyIdx-first.GreedyIdx
+			if dc < n || dg < n || dg*2 < dc || dc*2 < dg {
+				continue
+			}
+			// A noisy edge can still be located if the expected boundary
+			// falls near a pause longer than two local character intervals.
+			minPause := 2 * (last.TimeMS - first.TimeMS) / int64(dg)
+			limit := min(dc, 3*n)
+			if prefix := first.BookChar - start; prefix == 0 {
+				cut(start, first.TimeMS)
+			} else if prefix <= limit {
+				expected := first.GreedyIdx - prefix
+				i := nearbyPause(greedy, expected, max(2, prefix/4), minPause)
+				if i > 0 && i <= first.GreedyIdx {
+					cut(start, greedy[i].TimeMS-min(40, minPause/2))
+				}
+			}
+			if suffix := end - last.BookChar - n; suffix == 0 {
+				cut(end, greedy[last.GreedyIdx+n-1].EndMS)
+			} else if suffix <= limit {
+				expected := last.GreedyIdx + n + suffix
+				i := nearbyPause(greedy, expected, max(2, suffix/4), minPause)
+				if i >= last.GreedyIdx+n {
+					cut(end, greedy[i-1].EndMS+min(40, minPause/2))
+				}
+			}
+		}
+		cut(reg.EndChar, reg.EndMS)
+	}
+	return out
+}
+
+// nearbyPause returns the index of the first character after the longest
+// qualifying gap, or -1 if the timing evidence is inconclusive.
+func nearbyPause(greedy []GreedyPoint, expected, radius int, minGap int64) int {
+	best := -1
+	for i := max(1, expected-radius); i <= min(len(greedy)-1, expected+radius); i++ {
+		if gap := greedy[i].TimeMS - greedy[i-1].EndMS; gap > minGap {
+			minGap, best = gap, i
+		}
+	}
+	return best
 }

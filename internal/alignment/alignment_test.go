@@ -571,3 +571,25 @@ func TestBuildRegionsWordBoundariesAndSegmentBreaks(t *testing.T) {
 		}
 	})
 }
+
+func TestPassageAfterExtraNarrationWithNoisyOpening(t *testing.T) {
+	vocab := ctc.DefaultEnglishVocab()
+	const first = "The clouds had lifted and the narrow mountain road was empty."
+	const last = "We walked slowly toward the old stone bridge beside the river."
+	book, err := epub.BuildBook("noisy", "en", []epub.Chapter{{Href: "ch.xhtml", Text: first + "\n" + last}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first passage has no exact end anchor. The second
+	// has a misrecognised opening after an audio-only announcement.
+	a := makeSyntheticEmissions(vocab, "thecloudshadliftedandthenarrowmountainroadwasemty", 5, 3, 20, 0)
+	b := makeSyntheticEmissions(vocab, "thisrecordingwasmadeinlondonforthenationallibrary", 0, 3, 20, a.EndMS)
+	c := makeSyntheticEmissions(vocab, "wevalkedslowlytowardtheoldstonebridgebesidetheriver", 0, 3, 5, b.EndMS)
+	res, err := AlignBook(book, []*ctc.Emissions{a, b, c}, vocab, c.EndMS)
+	if err != nil {
+		t.Fatalf("%v: %+v", err, res)
+	}
+	if len(res.Passages) != 2 || res.Passages[0].EndMS > a.EndMS || res.Passages[1].StartMS < b.EndMS-40 || res.Passages[1].StartMS > b.EndMS+40 {
+		t.Fatalf("announcement displaced neighbouring passages: %+v", res.Evidence)
+	}
+}

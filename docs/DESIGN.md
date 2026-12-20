@@ -66,18 +66,50 @@ models are downloaded atomically with SHA-256 verification during the job's
   `liseur-sync`'s `alignmentText` verbatim, with UTF-16 passage/word offsets
   and vocabulary-aware normalisation (`Vocab.NormalizeWord`) that preserves
   native accented characters (`é`, `ç`, `à`, `ñ`, etc.) when present in the
-  language model's vocabulary.
+  language model's vocabulary. Sentence endings include `。！？؟։` even
+  without following whitespace. A single token containing Han characters
+  or kana can span an entire sentence and exceed the usual five-second
+  word limit. A gap longer than five seconds between aligned characters
+  inside such a token disqualifies the passage.
 - **Audio decoding & checkpointing (`internal/audio`, `internal/jobs`)**:
   Incremental 16 kHz mono FFmpeg decoding (M4B or ordered MP3/OGG/Opus tracks).
   Emission chunks are written atomically to `<job-dir>/emissions/chunk-NNNNNN.ltem`
-  with a validated `manifest.json` keyed by model ID, model SHA-256, EPUB/audio
-  hashes, sample rate, stride, chunk size, and algorithm version.
-- **Coarse localisation & Viterbi (`internal/alignment`)**: Rune-safe unique
-  n-gram anchor discovery, LIS + piecewise RANSAC outlier rejection, ~2,000-char
-  bounded regions, and native Go CTC Viterbi forced alignment (inserting
-  QuartzNet's `▁` space token between words for sharp word boundaries, with
-  character-only fallback if a region is frame-tight).
-- **Quality & mismatch detection**: 3-sample interior check (50%, 20%, 80%) for
-  recordings ≥ 10 min; per-passage independent greedy-decoding LCS similarity
-  (`>= 0.35`) and combined match (`>= 0.55`); books below 35% text or speech
-  coverage are rejected as `mismatch` (HTTP 422, `book_mismatch`).
+  with a manifest keyed by the recording hash, model ID and hash, sample rate,
+  stride, chunk size and preprocessing version. The validated EPUB hash is
+  stored separately. For recordings of at least ten minutes, a different
+  EPUB triggers the pairing check again. Cached words supply any complete
+  30-second sample windows at 50%, 20% and 80% of the recording. When a
+  word crosses a window boundary, character timestamps from the cached
+  emissions determine which characters fall inside the sample.
+- **Fine alignment** uses bounded regions of about 2,000 characters. Two
+  non-overlapping n-grams unique in both streams can establish a passage
+  boundary within a region. For noisy openings or endings, the aligner
+  looks for a pause longer than two local character intervals. The pace
+  estimate for the recording uses decoded speech so edits to the EPUB
+  do not change it. At either edge Viterbi lets the blank compete at
+  half the likelihood of the strongest class if that exceeds its own
+  likelihood. Interior blanks use the original model scores.
+- **Passage validation** requires greedy character similarity of at least 0.35
+  and a combined match of at least 0.55. For ten or more aligned characters,
+  at least half must have a mean log probability above the uniform
+  baseline `−log(vocabulary size)`. The fraction above this baseline is
+  an acoustic support measure, not a calibrated probability.
+  Speech coverage counts decoded characters inside accepted playback intervals.
+  Below 35% text or speech coverage the job reports `mismatch` (HTTP 422,
+  `book_mismatch`) and withholds the transcript.
+
+## Inspecting a job
+
+`<job-dir>/alignment.json` records the input hashes and any mismatch reason.
+Once alignment runs it includes the summary, passage candidates identified by
+EPUB href and UTF-16 offsets, and intervals of unmapped audio containing
+decoded characters. A passage with a rejection reason is excluded from
+playback. A zero-length candidate has no timing. The report survives a
+coverage rejection. An early pairing rejection has no passage candidates.
+
+The job retains up to 512 MiB of emissions including the manifest. Larger
+sets are removed as a whole after success or a book mismatch. Paused and
+failed jobs keep all chunks for resumption. Deletion or expiry removes the
+report and emissions.
+Calling `RunPipeline` with the same emissions directory can reuse the recording.
+New HTTP jobs have their own directories.

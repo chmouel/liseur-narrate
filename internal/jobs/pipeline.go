@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/chmouel/liseur-transcribe/internal/alignment"
@@ -149,14 +151,13 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 	modelInfo := engine.Info()
 	vocab := engine.Vocab()
 	key := CheckpointKey{
-		ModelID:          modelInfo.ID,
-		ModelSHA256:      modelInfo.SHA256,
-		EPUBSHA256:       book.Digest,
-		AudioSHA256:      meta.AudioSHA256,
-		SampleRate:       modelInfo.SampleRate,
-		StrideSamples:    modelInfo.StrideSamples,
-		ChunkSeconds:     cfg.ChunkSeconds,
-		AlgorithmVersion: AlgorithmVersion,
+		ModelID:              modelInfo.ID,
+		ModelSHA256:          modelInfo.SHA256,
+		AudioSHA256:          meta.AudioSHA256,
+		SampleRate:           modelInfo.SampleRate,
+		StrideSamples:        modelInfo.StrideSamples,
+		ChunkSeconds:         cfg.ChunkSeconds,
+		PreprocessingVersion: preprocessingVersion,
 	}
 
 	manifest, err := LoadCheckpoint(cfg.EmissionsDir, key)
@@ -170,11 +171,44 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 		manifest = &CheckpointManifest{Key: key}
 	}
 
-	// Early book-pair validation for recordings >= 10 minutes when starting fresh.
-	if meta.DurationMS >= 600_000 && !hasCheckpoint {
+	trimFinishedReplay := func() {
+		if ctx.Err() == nil {
+			if err := trimReplay(cfg.EmissionsDir, maxReplayBytes); err != nil {
+				slog.Warn("trim replay data", "error", err)
+			}
+		}
+	}
+
+	saveReport := func(res *alignment.Result, cause error) error {
+		report := struct {
+			*alignment.Result
+			AudioSHA256 string `json:"audio_sha256"`
+			EPUBSHA256  string `json:"epub_sha256"`
+			Reason      string `json:"reason,omitempty"`
+		}{Result: res, AudioSHA256: meta.AudioSHA256, EPUBSHA256: book.Digest}
+		if cause != nil {
+			report.Reason = cause.Error()
+		}
+		return writeJSONAtomic(filepath.Join(filepath.Dir(cfg.OutputPath), "alignment.json"), report)
+	}
+
+	// Reusing the recording does not establish that a new EPUB matches it.
+	if meta.DurationMS >= 600_000 && manifest.ValidatedEPUB != book.Digest {
 		reportStage("checking", meta.DurationMS)
-		if err := checkPair(ctx, cfg.Audio, meta, book, engine, cfg.Gate); err != nil {
+		if err := checkPair(ctx, cfg, meta, book, engine, manifest.Chunks); err != nil {
+			if errors.Is(err, alignment.ErrMismatch) {
+				if reportErr := saveReport(nil, err); reportErr != nil {
+					return nil, meta.DurationMS, fmt.Errorf("save alignment report: %w", reportErr)
+				}
+				trimFinishedReplay()
+			}
 			return nil, meta.DurationMS, err
+		}
+		manifest.ValidatedEPUB = book.Digest
+		if hasCheckpoint {
+			if err := SaveCheckpoint(cfg.EmissionsDir, manifest); err != nil {
+				return nil, meta.DurationMS, fmt.Errorf("save checkpoint: %w", err)
+			}
 		}
 	}
 
@@ -299,9 +333,12 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 	}
 
 	res, err := alignment.AlignBook(book, emissions, vocab, meta.DurationMS)
+	if reportErr := saveReport(res, err); reportErr != nil {
+		return nil, meta.DurationMS, fmt.Errorf("save alignment report: %w", reportErr)
+	}
 	if err != nil {
 		if errors.Is(err, alignment.ErrMismatch) {
-			_ = os.RemoveAll(cfg.EmissionsDir)
+			trimFinishedReplay()
 		}
 		return nil, meta.DurationMS, err
 	}
@@ -328,6 +365,7 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 	if err := transcript.Publish(hdr, chunkLines, res.Passages, cfg.OutputPath); err != nil {
 		return nil, meta.DurationMS, fmt.Errorf("publish transcript: %w", err)
 	}
+	trimFinishedReplay()
 	totalElapsed := time.Since(jobStarted)
 	totalSpeed := 0.0
 	if totalElapsed > 0 {
@@ -341,26 +379,35 @@ func RunPipeline(ctx context.Context, cfg PipelineConfig) (*alignment.Summary, i
 		"passage_coverage", fmt.Sprintf("%.1f%%", res.Summary.PassageCoverage*100),
 	)
 
-	// Clean up intermediate emission chunks after publishing the final transcript.
-	_ = os.RemoveAll(cfg.EmissionsDir)
-
 	return &res.Summary, meta.DurationMS, nil
 }
 
-func checkPair(ctx context.Context, src audio.Source, meta audio.Metadata, book *epub.Book, engine EmissionEngine, gate *CPUGate) error {
+func checkPair(ctx context.Context, cfg PipelineConfig, meta audio.Metadata, book *epub.Book, engine EmissionEngine, cached []ChunkMeta) error {
 	idx := alignment.BuildNGramIndex(book.NormText, 0)
 	var lastErr error
 	for _, pct := range []int64{50, 20, 80} {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if gate != nil {
-			if err := gate.Wait(ctx); err != nil {
+		if cfg.Gate != nil {
+			if err := cfg.Gate.Wait(ctx); err != nil {
 				return err
 			}
 		}
 		startMS := meta.DurationMS * pct / 100
-		win, err := audio.DecodeWindow(ctx, src, startMS, 30_000, meta.Chapters)
+		endMS := startMS + 30_000
+		if len(cached) > 0 && cached[len(cached)-1].EndMS >= endMS {
+			sample, err := cachedSample(cfg.EmissionsDir, cached, engine.Vocab(), startMS, endMS)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if alignment.CheckSample(idx, sample) {
+				return nil
+			}
+			continue
+		}
+		win, err := audio.DecodeWindow(ctx, cfg.Audio, startMS, 30_000, meta.Chapters)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -393,4 +440,37 @@ func checkPair(ctx context.Context, src audio.Source, meta audio.Metadata, book 
 	return &alignment.MismatchError{
 		Reason: "EPUB/audio mismatch: no reliable shared phrases in three audio samples",
 	}
+}
+
+func cachedSample(dir string, cached []ChunkMeta, vocab *ctc.Vocab, startMS, endMS int64) (string, error) {
+	var sample strings.Builder
+	for _, chunk := range cached {
+		if chunk.StartMS >= endMS {
+			break
+		}
+		if chunk.EndMS <= startMS {
+			continue
+		}
+		// A single decoded word can span the whole window in unspaced text.
+		if slices.ContainsFunc(chunk.Words, func(w ctc.GreedyWord) bool {
+			return w.StartMS < startMS && w.EndMS > startMS || w.StartMS < endMS && w.EndMS > endMS
+		}) {
+			em, err := ctc.ReadEmissions(filepath.Join(dir, chunk.File))
+			if err != nil {
+				return "", fmt.Errorf("read emission chunk %d: %w", chunk.Index, err)
+			}
+			for _, ch := range ctc.GreedyDecodeChars(em, vocab) {
+				if ch.StartMS >= startMS && ch.StartMS < endMS {
+					sample.WriteRune(ch.Rune)
+				}
+			}
+			continue
+		}
+		for _, word := range chunk.Words {
+			if word.StartMS >= startMS && word.EndMS <= endMS {
+				sample.WriteString(word.Text)
+			}
+		}
+	}
+	return sample.String(), nil
 }

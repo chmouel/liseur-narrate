@@ -148,3 +148,28 @@ func TestReadBookSpineOrderAndRecovery(t *testing.T) {
 		t.Fatalf("chapter 1 = %+v", book.Chapters[1])
 	}
 }
+
+func TestMultilingualPassageBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want []string
+	}{
+		{"🌙「夜です。」静かですね！？次の朝。", []string{"🌙「夜です。」", "静かですね！？", "次の朝。"}},
+		{"下雨了。你去哪儿？“回家！”", []string{"下雨了。", "你去哪儿？", "“回家！”"}},
+		{"هل نذهب؟نعم، الآن.\nԵրևան։ Գարուն է։", []string{"هل نذهب؟", "نعم، الآن.", "Երևան։", "Գարուն է։"}},
+		{"« Ça va ? » Oui…\u00a0Puis 3.14 euros.", []string{"« Ça va ? »", "Oui…", "Puis 3.14 euros."}},
+		{"Er blieb stehen. »Was ist los?«", []string{"Er blieb stehen.", "»Was ist los?«"}},
+	} {
+		got := SplitPassages(tc.text)
+		if len(got) != len(tc.want) {
+			t.Errorf("%q: got %+v, want %q", tc.text, got, tc.want)
+			continue
+		}
+		u16 := utf16.Encode([]rune(tc.text))
+		for i, sp := range got {
+			if sp.Text != tc.want[i] || string(utf16.Decode(u16[sp.StartOffset:sp.EndOffset])) != sp.Text {
+				t.Errorf("passage %d in %q: %+v, want %q", i, tc.text, sp, tc.want[i])
+			}
+		}
+	}
+}

@@ -9,19 +9,21 @@ import (
 	"github.com/chmouel/liseur-transcribe/internal/ctc"
 )
 
-const AlgorithmVersion = 4
+const preprocessingVersion = 1
 
-// CheckpointKey identifies all inputs and model/algorithm settings that must match
-// before reusing on-disk emission chunks.
+// Only completed and mismatched jobs are subject to the replay limit.
+const maxReplayBytes = 512 << 20
+
+// CheckpointKey identifies the recording, model and preprocessing settings required
+// for reusing on-disk emission chunks.
 type CheckpointKey struct {
-	ModelID          string `json:"model_id"`
-	ModelSHA256      string `json:"model_sha256"`
-	EPUBSHA256       string `json:"epub_sha256"`
-	AudioSHA256      string `json:"audio_sha256"`
-	SampleRate       int    `json:"sample_rate"`
-	StrideSamples    int    `json:"stride_samples"`
-	ChunkSeconds     int    `json:"chunk_seconds"`
-	AlgorithmVersion int    `json:"algorithm_version"`
+	ModelID              string `json:"model_id"`
+	ModelSHA256          string `json:"model_sha256"`
+	AudioSHA256          string `json:"audio_sha256"`
+	SampleRate           int    `json:"sample_rate"`
+	StrideSamples        int    `json:"stride_samples"`
+	ChunkSeconds         int    `json:"chunk_seconds"`
+	PreprocessingVersion int    `json:"preprocessing_version"`
 }
 
 // ChunkMeta records one completed emission chunk on disk.
@@ -35,8 +37,9 @@ type ChunkMeta struct {
 
 // CheckpointManifest is persisted atomically in <job-dir>/emissions/manifest.json.
 type CheckpointManifest struct {
-	Key    CheckpointKey `json:"key"`
-	Chunks []ChunkMeta   `json:"chunks"`
+	ValidatedEPUB string        `json:"validated_epub,omitempty"`
+	Key           CheckpointKey `json:"key"`
+	Chunks        []ChunkMeta   `json:"chunks"`
 }
 
 // LoadCheckpoint loads and validates an existing checkpoint manifest.
@@ -79,11 +82,15 @@ func SaveCheckpoint(emDir string, m *CheckpointManifest) error {
 	if err := os.MkdirAll(emDir, 0o700); err != nil {
 		return err
 	}
-	data, err := json.Marshal(m)
+	return writeJSONAtomic(filepath.Join(emDir, "manifest.json"), m)
+}
+
+func writeJSONAtomic(path string, value any) error {
+	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(emDir, "manifest.json.tmp")
+	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
@@ -102,10 +109,32 @@ func SaveCheckpoint(emDir string, m *CheckpointManifest) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(emDir, "manifest.json"))
+	return os.Rename(tmp, path)
 }
 
 // ChunkFilename returns the deterministic on-disk name for chunk index idx.
 func ChunkFilename(idx int) string {
 	return fmt.Sprintf("chunk-%06d.ltem", idx)
+}
+
+// Keep all chunks or none so a retained recording can be replayed in full.
+func trimReplay(dir string, budget int64) error {
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		budget -= info.Size()
+		if budget < 0 {
+			return os.RemoveAll(dir)
+		}
+	}
+	return nil
 }

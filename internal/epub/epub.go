@@ -14,6 +14,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf16"
 
 	"golang.org/x/net/html"
@@ -54,7 +55,7 @@ type Word struct {
 	StartOffset int // UTF-16 code units within Chapter.Text
 	EndOffset   int // UTF-16 code units within Chapter.Text (exclusive)
 	Text        string
-	Norm        string // normalized model characters (a-z and ')
+	Norm        string // normalized characters in the selected vocabulary
 	FirstChar   int    // index into Book.NormChars
 	LastChar    int    // exclusive index into Book.NormChars
 }
@@ -289,93 +290,60 @@ type PassageSpan struct {
 	Text        string
 }
 
-// SplitPassages splits canonical chapter text into sentences/lines with exact UTF-16 offsets,
-// matching liseur-transcribe v1's sentence boundary semantics.
+// SplitPassages splits canonical chapter text without changing its UTF-16 offsets.
 func SplitPassages(text string) []PassageSpan {
-	if text == "" {
-		return nil
-	}
 	var out []PassageSpan
-	// Walk byte-by-byte / rune-by-rune splitting at newlines or sentence-ending
-	// punctuation ([.!?…]) followed by optional closing quotes ([»”’"]) and whitespace/EOL.
-	lines := strings.Split(text, "\n")
-	utf16Pos := 0
-	for li, line := range lines {
-		if li > 0 {
-			utf16Pos++ // '\n' is 1 UTF-16 code unit
+	offset := 0
+	for line := range strings.SplitSeq(text, "\n") {
+		runes := []rune(line)
+		start := 0
+		emit := func(end int) {
+			part := string(runes[start:end])
+			quote := strings.TrimSpace(part)
+			if quote != "" {
+				pos := offset + utf16Len(part[:strings.Index(part, quote)])
+				out = append(out, PassageSpan{StartOffset: pos, EndOffset: pos + utf16Len(quote), Text: quote})
+			}
+			offset += utf16Len(part)
+			start = end
 		}
-		if line == "" {
-			continue
-		}
-		lineStart := utf16Pos
-		segs := splitLineSentences(line)
-		for _, seg := range segs {
-			quote := strings.TrimSpace(seg.text)
-			if quote == "" {
+		for i := 0; i < len(runes); i++ {
+			if !isSentencePunct(runes[i]) {
 				continue
 			}
-			leadIdx := strings.Index(seg.text, quote)
-			start := lineStart + utf16Len(line[:seg.byteStart+leadIdx])
-			end := start + utf16Len(quote)
-			out = append(out, PassageSpan{
-				StartOffset: start,
-				EndOffset:   end,
-				Text:        quote,
-			})
-		}
-		utf16Pos += utf16Len(line)
-	}
-	return out
-}
-
-type lineSeg struct {
-	byteStart int
-	text      string
-}
-
-func splitLineSentences(line string) []lineSeg {
-	var out []lineSeg
-	runes := []rune(line)
-	byteOffs := make([]int, len(runes)+1)
-	b := 0
-	for i, r := range runes {
-		byteOffs[i] = b
-		b += len(string(r))
-	}
-	byteOffs[len(runes)] = b
-
-	segStart := 0
-	for i := 0; i < len(runes); i++ {
-		if isSentencePunct(runes[i]) {
 			j := i + 1
+			for j < len(runes) && isSentencePunct(runes[j]) {
+				j++
+			}
+			// Full-width and script-specific terminators need no following space.
+			unspaced := strings.ContainsRune("。！？؟։", runes[j-1])
 			for j < len(runes) && isClosingQuote(runes[j]) {
 				j++
 			}
-			if j == len(runes) || runes[j] == ' ' || runes[j] == '\t' {
-				out = append(out, lineSeg{
-					byteStart: byteOffs[segStart],
-					text:      line[byteOffs[segStart]:byteOffs[j]],
-				})
-				segStart = j
-				i = j - 1
+			// A spaced » can close a French quote or open a German one.
+			if j+1 < len(runes) && unicode.IsSpace(runes[j]) && runes[j+1] == '»' &&
+				(j+2 == len(runes) || unicode.IsSpace(runes[j+2])) {
+				j += 2
 			}
+			if unspaced || j == len(runes) || unicode.IsSpace(runes[j]) {
+				emit(j)
+			}
+			i = j - 1
 		}
-	}
-	if segStart < len(runes) {
-		out = append(out, lineSeg{
-			byteStart: byteOffs[segStart],
-			text:      line[byteOffs[segStart]:],
-		})
+		if start < len(runes) {
+			emit(len(runes))
+		}
+		offset++ // newline
 	}
 	return out
 }
 
 func isSentencePunct(r rune) bool {
-	return r == '.' || r == '!' || r == '?' || r == '…'
+	return strings.ContainsRune(".!?…。！？؟։", r)
 }
 
 func isClosingQuote(r rune) bool {
-	return r == '»' || r == '”' || r == '’' || r == '"'
+	return r == '"' || unicode.Is(unicode.Pf, r) || unicode.Is(unicode.Pe, r)
 }
 
 func utf16Len(s string) int {

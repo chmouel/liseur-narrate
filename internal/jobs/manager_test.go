@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,18 +14,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chmouel/liseur-transcribe/internal/alignment"
+	"github.com/chmouel/liseur-transcribe/internal/audio"
 	"github.com/chmouel/liseur-transcribe/internal/ctc"
 	"github.com/chmouel/liseur-transcribe/internal/epub"
 	"github.com/chmouel/liseur-transcribe/internal/jobs"
 )
 
 type countingEngine struct {
-	vocab   *ctc.Vocab
-	modelID string
-	sha     string
-	text    string
-	delay   time.Duration
-	calls   atomic.Int32
+	vocab         *ctc.Vocab
+	modelID       string
+	sha           string
+	text          string
+	speechStartMS int64
+	delay         time.Duration
+	calls         atomic.Int32
 }
 
 func (e *countingEngine) Vocab() *ctc.Vocab { return e.vocab }
@@ -47,8 +52,8 @@ func (e *countingEngine) EmitPCM16(pcm []byte, startMS, endMS int64) (*ctc.Emiss
 	data := make([]float32, frames*V)
 	// Slice e.text proportionally to [startMS, endMS) over total 25000ms.
 	totalMS := int64(25000)
-	c0 := int(startMS * int64(len(e.text)) / totalMS)
-	c1 := int(endMS * int64(len(e.text)) / totalMS)
+	c0 := int((startMS - e.speechStartMS) * int64(len(e.text)) / totalMS)
+	c1 := int((endMS - e.speechStartMS) * int64(len(e.text)) / totalMS)
 	c0 = max(0, min(c0, len(e.text)))
 	c1 = max(c0, min(c1, len(e.text)))
 	sub := e.text[c0:c1]
@@ -121,14 +126,13 @@ func TestCheckpointReuseAndInvalidation(t *testing.T) {
 	dir := t.TempDir()
 	emDir := filepath.Join(dir, "emissions")
 	key := jobs.CheckpointKey{
-		ModelID:          "m1",
-		ModelSHA256:      "aaa",
-		EPUBSHA256:       "bbb",
-		AudioSHA256:      "ccc",
-		SampleRate:       16000,
-		StrideSamples:    320,
-		ChunkSeconds:     30,
-		AlgorithmVersion: jobs.AlgorithmVersion,
+		ModelID:              "m1",
+		ModelSHA256:          "aaa",
+		AudioSHA256:          "ccc",
+		SampleRate:           16000,
+		StrideSamples:        320,
+		ChunkSeconds:         30,
+		PreprocessingVersion: 1,
 	}
 	em := &ctc.Emissions{
 		StartMS: 0, EndMS: 1000, SampleRate: 16000, StrideSamples: 320,
@@ -296,5 +300,102 @@ func TestPauseRestartAndResumeFromCheckpoint(t *testing.T) {
 	// Total calls across both runs should equal total chunks (no recomputation of saved chunks).
 	if callsBeforeRestart < 1 || eng2.calls.Load() >= 3 {
 		t.Fatalf("expected checkpoint reuse (before=%d, after=%d)", callsBeforeRestart, eng2.calls.Load())
+	}
+}
+
+func TestPipelineReplayWithDifferentEPUB(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "long.wav")
+	if out, err := exec.Command("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "600", path).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg: %v: %s", err, out)
+	}
+	const text = "The morning sun rose quietly over the northern ridge while birds crossed the valley."
+	eng := &countingEngine{vocab: ctc.DefaultEnglishVocab(), modelID: "test", text: epub.NormalizeForModel(text), speechStartMS: 300000}
+	cfg := jobs.PipelineConfig{
+		Engine: eng, Audio: audio.Source{Single: path}, ChunkSeconds: 25,
+		EPUBPath:     filepath.Join(dir, "book.epub"),
+		EmissionsDir: filepath.Join(dir, "emissions"),
+		OutputPath:   filepath.Join(dir, "book.transcribe"),
+	}
+	run := func(printed string, mismatch bool) alignment.Result {
+		t.Helper()
+		makeSmallEPUB(t, cfg.EPUBPath, printed)
+		_, _, err := jobs.RunPipeline(t.Context(), cfg)
+		if (mismatch && !errors.Is(err, alignment.ErrMismatch)) || (!mismatch && err != nil) {
+			t.Fatalf("mismatch=%v, got %v", mismatch, err)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "alignment.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var report struct {
+			alignment.Result
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal(data, &report); err != nil {
+			t.Fatal(err)
+		}
+		if (report.Reason != "") != mismatch {
+			t.Fatalf("unexpected report reason %q", report.Reason)
+		}
+		if mismatch && !strings.Contains(report.Reason, "three audio samples") && len(report.Evidence) == 0 {
+			t.Fatalf("expected a pairing or coverage failure: %s", data)
+		}
+		return report.Result
+	}
+	// The text matches the audio sample, but most of the EPUB is unmapped.
+	report := run(text+strings.Repeat(" A submarine drifted silently beneath the frozen ocean.", 20), true)
+	if report.Summary.Passages != 1 || len(report.Evidence) != 21 || report.Evidence[1].Reason == "" {
+		t.Fatalf("missing partial evidence: %+v", report)
+	}
+	if _, err := os.Stat(cfg.OutputPath); !os.IsNotExist(err) {
+		t.Fatal("published low-coverage transcript")
+	}
+	calls := eng.calls.Load()
+	report = run(text, false)
+	if report.Summary.Passages != 1 || report.Evidence[0].Reason != "" {
+		t.Fatalf("expected accepted passage: %+v", report)
+	}
+	book, err := epub.ReadBook(cfg.EPUBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(cfg.EmissionsDir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest jobs.CheckpointManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.ValidatedEPUB != book.Digest {
+		t.Error("replay did not persist the newly validated EPUB")
+	}
+
+	// Sparse padding exceeds the replay limit without changing the decoded frames.
+	chunk := filepath.Join(cfg.EmissionsDir, jobs.ChunkFilename(0))
+	if err := os.Truncate(chunk, 513<<20); err != nil {
+		t.Fatal(err)
+	}
+	broken := cfg
+	broken.OutputPath = cfg.EmissionsDir // cannot publish over a directory
+	if _, _, err := jobs.RunPipeline(t.Context(), broken); err == nil || errors.Is(err, alignment.ErrMismatch) {
+		t.Fatalf("expected publication failure, got %v", err)
+	}
+	if _, err := os.Stat(chunk); err != nil {
+		t.Fatalf("resumable failure lost checkpoint: %v", err)
+	}
+	report = run("The gardener carefully watered the roses beside the old wooden fence.", true)
+	if len(report.Evidence) != 0 {
+		t.Fatal("unrelated book reached fine alignment")
+	}
+	if _, err := os.Stat(cfg.EmissionsDir); !os.IsNotExist(err) {
+		t.Fatalf("expected terminal mismatch to remove oversized replay, got %v", err)
+	}
+	if eng.calls.Load() != calls {
+		t.Fatalf("replayed recording required %d additional model calls", eng.calls.Load()-calls)
 	}
 }

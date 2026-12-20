@@ -171,6 +171,13 @@ func (v *Vocab) NormalizeWord(s string) string {
 			out.WriteRune(r)
 			continue
 		}
+		// Some vocabularies represent Latin letters only in uppercase.
+		if upper := unicode.ToUpper(r); upper != r {
+			if _, ok := v.CharID(upper); ok {
+				out.WriteRune(upper)
+				continue
+			}
+		}
 		// Fallback: NFKD-decompose and keep supported base letters.
 		for _, dr := range norm.NFKD.String(string(r)) {
 			if unicode.Is(unicode.Mn, dr) {

@@ -3,6 +3,7 @@ package alignment
 import (
 	"errors"
 	"math"
+	"slices"
 
 	"github.com/chmouel/liseur-transcribe/internal/ctc"
 )
@@ -84,7 +85,12 @@ func ViterbiAlign(em *ctc.Emissions, tokens []int, blankID int) ([]TokenSpan, fl
 
 	// Initialization at t = 0.
 	row0 := em.Row(0)
-	prev[0] = row0[states[0]]
+	// At an outer edge, allow waiting through unrelated speech at half
+	// the likelihood of the strongest class. A clear label still wins.
+	edgeScore := func(row []float32) float32 {
+		return max(row[blankID], slices.Max(row)-math.Ln2)
+	}
+	prev[0] = edgeScore(row0)
 	if U > 1 {
 		prev[1] = row0[states[1]]
 	}
@@ -138,7 +144,11 @@ func ViterbiAlign(em *ctc.Emissions, tokens []int, blankID int) ([]TokenSpan, fl
 			if math.IsInf(float64(best), -1) {
 				continue
 			}
-			curr[u] = best + row[states[u]]
+			score := row[states[u]]
+			if u == 0 || u == U-1 {
+				score = edgeScore(row)
+			}
+			curr[u] = best + score
 			if !useBand {
 				back[backRowOff+u] = move
 			} else {
