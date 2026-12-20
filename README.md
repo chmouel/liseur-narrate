@@ -32,6 +32,10 @@ curl -fS \
   -o Book.transcribe
 ```
 
+Add `?format=epub` to the result URL to download a standalone EPUB 3 with
+word-level read-along narration instead (see
+[docs/USAGE.md](docs/USAGE.md#narrated-epub)).
+
 The server has no TLS. Run it only on a trusted network. See
 [Pairing](#pairing) for how it locks itself to one client.
 

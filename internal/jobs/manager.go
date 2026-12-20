@@ -127,6 +127,9 @@ type Manager struct {
 	activeReason string
 	activeCancel context.CancelFunc
 
+	// Narrated EPUB exports in progress, by job ID (protected by mu).
+	exports map[string]*exportRun
+
 	// Broadcast channel closed and replaced on every state change.
 	changedCh chan struct{}
 
@@ -148,6 +151,7 @@ func NewManager(cfg Config) *Manager {
 		cfg:       cfg,
 		instance:  NewHexID(),
 		jobs:      make(map[string]*Job),
+		exports:   make(map[string]*exportRun),
 		changedCh: make(chan struct{}),
 	}
 }
@@ -431,8 +435,12 @@ func (m *Manager) Delete(id string) error {
 		return fmt.Errorf("%w: job is still active", ErrInvalidState)
 	}
 	delete(m.jobs, id)
+	exporting := m.cancelExportLocked(id)
 	m.notifyLocked()
 	m.mu.Unlock()
+	if exporting != nil {
+		<-exporting
+	}
 	return os.RemoveAll(m.JobDir(id))
 }
 
@@ -441,10 +449,14 @@ func (m *Manager) Cleanup() {
 	now := float64(time.Now().UnixNano()) / 1e9
 	m.mu.Lock()
 	var expired []string
+	var exporting []<-chan struct{}
 	for id, job := range m.jobs {
 		if job.ExpiresAt != nil && *job.ExpiresAt <= now && !IsActive(job.State) {
 			expired = append(expired, id)
 			delete(m.jobs, id)
+			if done := m.cancelExportLocked(id); done != nil {
+				exporting = append(exporting, done)
+			}
 		}
 	}
 	if len(expired) > 0 {
@@ -452,6 +464,9 @@ func (m *Manager) Cleanup() {
 	}
 	m.mu.Unlock()
 
+	for _, done := range exporting {
+		<-done
+	}
 	for _, id := range expired {
 		_ = os.RemoveAll(m.JobDir(id))
 	}
@@ -739,30 +754,27 @@ func (m *Manager) workerLoop() {
 	}
 }
 
+// jobInputs resolves a job's EPUB, recording, and local file versions.
+func (m *Manager) jobInputs(job *Job) (string, audio.Source, []FileVersion) {
+	if job.Local != nil {
+		if len(job.Local.Tracks) > 0 {
+			return job.Local.EPUB, audio.Source{Tracks: job.Local.Tracks}, job.Local.Version
+		}
+		return job.Local.EPUB, audio.Source{Single: job.Local.M4B}, job.Local.Version
+	}
+	dir := m.JobDir(job.ID)
+	m4bPath := filepath.Join(dir, "book.m4b")
+	if _, err := os.Stat(m4bPath); err == nil {
+		return filepath.Join(dir, "book.epub"), audio.Source{Single: m4bPath}, nil
+	}
+	tracks, _ := filepath.Glob(filepath.Join(dir, "track-*"))
+	sort.Strings(tracks)
+	return filepath.Join(dir, "book.epub"), audio.Source{Tracks: tracks}, nil
+}
+
 func (m *Manager) runJob(ctx context.Context, job *Job) {
 	dir := m.JobDir(job.ID)
-	epubPath := filepath.Join(dir, "book.epub")
-	var src audio.Source
-	var versions []FileVersion
-
-	if job.Local != nil {
-		epubPath = job.Local.EPUB
-		if len(job.Local.Tracks) > 0 {
-			src = audio.Source{Tracks: job.Local.Tracks}
-		} else {
-			src = audio.Source{Single: job.Local.M4B}
-		}
-		versions = job.Local.Version
-	} else {
-		m4bPath := filepath.Join(dir, "book.m4b")
-		if _, err := os.Stat(m4bPath); err == nil {
-			src = audio.Source{Single: m4bPath}
-		} else {
-			tracks, _ := filepath.Glob(filepath.Join(dir, "track-*"))
-			sort.Strings(tracks)
-			src = audio.Source{Tracks: tracks}
-		}
-	}
+	epubPath, src, versions := m.jobInputs(job)
 
 	gate := NewCPUGate(m.cfg.CPULimit, func(reason string) {
 		m.mu.Lock()

@@ -50,7 +50,7 @@ Endpoints:
 - `GET /jobs/{id}/events` (SSE stream)
 - `POST /jobs/{id}/pause`
 - `POST /jobs/{id}/resume`
-- `GET /jobs/{id}/result` (optional `?wait=1`)
+- `GET /jobs/{id}/result` (optional `?wait=1`, `?format=epub`)
 - `DELETE /jobs/{id}`
 
 Once paired, TCP requests other than `/healthz`, `/openapi.yaml` and `/pair`
@@ -66,3 +66,29 @@ submission starts a fresh job.
 
 A new job is refused with `507 insufficient_storage` when accepting it would
 leave less than 1 GiB free on the data disk.
+
+## Narrated EPUB
+
+`GET /jobs/{id}/result?format=epub` returns a standalone EPUB 3 with
+word-level media overlays and the recording embedded, so the book plays
+read-along in Liseur, Thorium and other EPUB 3 readers without this server
+or the `.transcribe` file:
+
+```sh
+curl -fS 'http://127.0.0.1:8765/jobs/<id>/result?format=epub&wait=1' -o Book-narrated.epub
+```
+
+The first request builds it from the job's original EPUB, recording and
+transcript; later requests reuse it until the job expires. Building never
+reruns alignment and never changes the originals. AAC (M4B), MP3 and Opus
+audio is copied unchanged and tracks stay separate files; other codecs are
+re-encoded to AAC. Response headers report `X-Overlay-Word-Coverage`,
+`X-Overlay-Passage-Fallbacks`, `X-Overlay-Unaligned-Ms`, `X-Overlay-Cues` and
+any `X-Overlay-Warnings`, such as exceeding the 150,000 cues Liseur plays.
+
+Errors: `403 local_export` for a local-file job requested over TCP (use the
+Unix socket), `409 inputs_changed` when the EPUB or recording no longer match
+the job, `422 unsupported_epub` for EPUB 2, encrypted, signed or fixed-layout
+books and books that already have media overlays, and `507
+insufficient_storage` when the export would not fit on the data disk. A
+failed export leaves the transcript downloadable.

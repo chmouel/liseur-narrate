@@ -33,6 +33,18 @@ new map can be generated without changing the book, but keeping the EPUB
 unchanged does not make every timing exact; alignment still depends on the
 edition and recording.
 
+On request, a job can also export a narrated EPUB 3 copy with word-level
+media overlays. It is built from the retained inputs and the completed map,
+without rerunning alignment. Words are located in the original chapter
+markup through the map's UTF-16 offsets and wrapped in `<span>` elements by
+byte insertion, so the rest of each document stays as it was. A word that
+cannot be wrapped without crossing a block makes its passage fall back to
+passage timing, and a chapter whose markup does not reproduce the canonical
+text is narrated without highlighting. Audio between aligned words plays
+against empty anchors, so every millisecond of the recording is in the
+overlay exactly once. Multiple tracks stay separate audio files on the
+recording clock.
+
 For the user-facing explanation, see the
 [Liseur Sync Transcribe guide](https://chmouel.github.io/liseur-sync/transcribe/#why-separate).
 

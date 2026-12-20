@@ -95,6 +95,7 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Mismatch' }
         '500': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
         '507': { $ref: '#/components/responses/Error' }
   /jobs/local:
     post:
@@ -191,15 +192,66 @@ paths:
       - $ref: '#/components/parameters/JobId'
     get:
       operationId: getTranscript
-      summary: Download the completed transcript
+      summary: Download the completed transcript or a narrated EPUB
+      description: >-
+        With format=epub, returns a standalone EPUB 3 with word-level media
+        overlays and the recording embedded, built on first request from the
+        job's original files and reused until the job expires. Local-file jobs
+        can only be exported over the Unix socket.
       parameters:
         - $ref: '#/components/parameters/Wait'
+        - name: format
+          in: query
+          schema: { type: string, enum: [transcribe, epub], default: transcribe }
       responses:
         '401': { $ref: '#/components/responses/Error' }
-        '200': { $ref: '#/components/responses/Transcript' }
+        '200':
+          description: The .transcribe file, or the narrated EPUB with format=epub
+          headers:
+            Location:
+              schema: { type: string }
+              description: Relative job status URL
+            X-Overlay-Word-Coverage:
+              schema: { type: number }
+              description: Fraction of aligned words narrated individually (format=epub)
+            X-Overlay-Passage-Fallbacks:
+              schema: { type: integer }
+              description: Passages narrated whole because their words could not be marked (format=epub)
+            X-Overlay-Unaligned-Ms:
+              schema: { type: integer }
+              description: Audio played without highlighting (format=epub)
+            X-Overlay-Cues:
+              schema: { type: integer }
+              description: Number of SMIL pars (format=epub)
+            X-Overlay-Warnings:
+              schema: { type: string }
+              description: Semicolon-separated export warnings, such as exceeding Liseur's cue limit (format=epub)
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            application/epub+zip:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
         '404': { $ref: '#/components/responses/Error' }
-        '409': { $ref: '#/components/responses/Unavailable' }
-        '422': { $ref: '#/components/responses/Mismatch' }
+        '409':
+          description: Result unavailable (job snapshot), or with format=epub the original files changed (inputs_changed)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Job'
+                  - $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: Pair rejected (job snapshot), or with format=epub the EPUB cannot carry overlays (unsupported_epub)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Job'
+                  - $ref: '#/components/schemas/ErrorBody'
+        '500': { $ref: '#/components/responses/Error' }
+        '507': { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     pairingToken:
@@ -273,15 +325,16 @@ components:
       description: Request error
       content:
         application/json:
-          schema:
-            type: object
-            required: [error_code, error]
-            properties:
-              error_code:
-                type: string
-                enum: [invalid_request, invalid_state, not_found, method_not_allowed, upload_too_large, insufficient_storage, unauthorized, already_paired, internal_error, http_error]
-              error: { type: string }
+          schema: { $ref: '#/components/schemas/ErrorBody' }
   schemas:
+    ErrorBody:
+      type: object
+      required: [error_code, error]
+      properties:
+        error_code:
+          type: string
+          enum: [invalid_request, invalid_state, not_found, method_not_allowed, upload_too_large, insufficient_storage, unauthorized, already_paired, internal_error, http_error, invalid_format, local_export, inputs_changed, unsupported_epub, export_failed, unavailable]
+        error: { type: string }
     Job:
       type: object
       description: Unix timestamps are in seconds. Audio positions are in milliseconds.

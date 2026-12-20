@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,6 +24,7 @@ import (
 	"github.com/chmouel/liseur-transcribe/internal/ctc"
 	"github.com/chmouel/liseur-transcribe/internal/epub"
 	"github.com/chmouel/liseur-transcribe/internal/jobs"
+	"github.com/chmouel/liseur-transcribe/internal/mediaoverlay"
 )
 
 //go:embed openapi.yaml
@@ -573,6 +576,11 @@ func (s *Server) handleResult(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, wait bool) {
+	format := r.URL.Query().Get("format")
+	if format != "" && format != "transcribe" && format != "epub" {
+		writeError(w, http.StatusBadRequest, "invalid_format", "format must be transcribe or epub")
+		return
+	}
 	for {
 		ch := s.mgr.Changed()
 		snap, err := s.mgr.Get(id)
@@ -583,6 +591,10 @@ func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, 
 		if !wait || !jobs.IsActive(snap.State) || s.mgr.Stopping() {
 			switch snap.State {
 			case jobs.StateDone:
+				if format == "epub" {
+					s.serveNarrated(w, r, snap.ID)
+					return
+				}
 				w.Header().Set("Content-Type", "application/octet-stream")
 				w.Header().Set("Content-Disposition", `attachment; filename="book.transcribe"`)
 				w.Header().Set("Location", "/jobs/"+snap.ID)
@@ -601,6 +613,54 @@ func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, 
 		case <-ch:
 		}
 	}
+}
+
+// serveNarrated builds or reuses a job's narrated EPUB and sends it.
+func (s *Server) serveNarrated(w http.ResponseWriter, r *http.Request, id string) {
+	res, err := s.mgr.Export(r.Context(), id, jobs.ExportOptions{AllowLocal: isUnixRequest(r), HasSpace: s.hasFreeSpace})
+	switch {
+	case err == nil:
+	case r.Context().Err() != nil:
+		return
+	case errors.Is(err, jobs.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "Unknown or expired job")
+		return
+	case errors.Is(err, jobs.ErrLocalExport):
+		writeError(w, http.StatusForbidden, "local_export", "Local-file jobs can only be exported over the Unix socket")
+		return
+	case errors.Is(err, mediaoverlay.ErrInputsChanged), errors.Is(err, fs.ErrNotExist):
+		writeError(w, http.StatusConflict, "inputs_changed", "The EPUB or recording no longer matches this job")
+		return
+	case errors.Is(err, mediaoverlay.ErrUnsupported):
+		writeError(w, http.StatusUnprocessableEntity, "unsupported_epub", err.Error())
+		return
+	case errors.Is(err, jobs.ErrNoSpace), errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		writeInsufficientStorage(w)
+		return
+	case errors.Is(err, jobs.ErrStopping):
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "The server is stopping")
+		return
+	default:
+		writeError(w, http.StatusInternalServerError, "export_failed", "Narrated EPUB export failed")
+		return
+	}
+	coverage := 0.0
+	if res.Words > 0 {
+		coverage = float64(res.WordPars) / float64(res.Words)
+	}
+	h := w.Header()
+	h.Set("X-Overlay-Word-Coverage", strconv.FormatFloat(coverage, 'f', 4, 64))
+	h.Set("X-Overlay-Passage-Fallbacks", strconv.Itoa(res.PassageFallbacks))
+	h.Set("X-Overlay-Unaligned-Ms", strconv.FormatInt(res.UnalignedMS, 10))
+	h.Set("X-Overlay-Cues", strconv.Itoa(res.Cues))
+	if len(res.Warnings) > 0 {
+		h.Set("X-Overlay-Warnings", strings.Join(res.Warnings, "; "))
+	}
+	h.Set("Content-Type", "application/epub+zip")
+	h.Set("Content-Disposition", `attachment; filename="book-narrated.epub"`)
+	h.Set("Location", "/jobs/"+id)
+	h.Set("Cache-Control", "no-store")
+	http.ServeFile(w, r, s.mgr.NarratedPath(id))
 }
 
 // dedupKey identifies a submission by language, EPUB digest, and input files.
