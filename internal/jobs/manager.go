@@ -20,10 +20,14 @@ import (
 
 	"github.com/chmouel/liseur-narrate/internal/alignment"
 	"github.com/chmouel/liseur-narrate/internal/audio"
+	"github.com/chmouel/liseur-narrate/internal/generate"
 	"github.com/chmouel/liseur-narrate/internal/transcript"
 )
 
 const (
+	KindAlign    = "align"
+	KindGenerate = "generate"
+
 	StateQueued   = "queued"
 	StateRunning  = "running"
 	StatePausing  = "pausing"
@@ -56,6 +60,9 @@ type LocalInputs struct {
 
 // Job is the persistent job record stored in <job-dir>/job.json.
 type Job struct {
+	Kind       string             `json:"kind"`
+	Options    *generate.Options  `json:"options,omitempty"`
+	Generation *generate.Progress `json:"generation,omitempty"`
 	ID         string             `json:"id"`
 	Language   *string            `json:"language"`
 	EPUBSHA256 string             `json:"epub_sha256"`
@@ -75,6 +82,9 @@ type Job struct {
 
 // Snapshot is the public JSON view of a Job matching openapi.yaml.
 type Snapshot struct {
+	Kind            string             `json:"kind"`
+	ResultType      string             `json:"result_type"`
+	Generation      *generate.Progress `json:"generation,omitempty"`
 	ID              string             `json:"id"`
 	State           string             `json:"state"`
 	Stage           *string            `json:"stage"`
@@ -107,6 +117,7 @@ type Config struct {
 	Retention    time.Duration
 	Engine       EmissionEngine
 	Provider     EngineProvider
+	OpenAI       generate.Client
 }
 
 // Manager owns the FIFO queue, single worker, persistent job metadata, and change notifications.
@@ -188,10 +199,18 @@ func (m *Manager) JobDir(id string) string {
 	return filepath.Join(m.cfg.DataDir, "job-"+id)
 }
 
-// ResultPath returns the path to a job's completed book.narrate file.
-func (m *Manager) ResultPath(id string) string {
-	return filepath.Join(m.JobDir(id), "book.narrate")
+func resultType(kind string) string {
+	if kind == KindGenerate {
+		return "m4b"
+	}
+	return "narrate"
 }
+
+func (m *Manager) ResultPath(id, kind string) string {
+	return filepath.Join(m.JobDir(id), "book."+resultType(kind))
+}
+
+func (m *Manager) CanGenerate() bool { return m.cfg.OpenAI.APIKey != "" }
 
 // Start locks the data directory, restores persisted jobs, cleans up expired ones,
 // and starts the background worker and reaper goroutines.
@@ -286,6 +305,18 @@ func (m *Manager) notifyLocked() {
 // When dedupKey matches a queued, running, or paused job, the staging directory
 // is discarded and that job is returned instead (a paused one is resumed).
 func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSHA256, dedupKey string, local *LocalInputs) (Snapshot, error) {
+	return m.enqueue(id, stagingDir, language, epubSHA256, dedupKey, local, nil)
+}
+
+func (m *Manager) EnqueueGeneration(id, stagingDir, epubSHA256, dedupKey string, opts generate.Options) (Snapshot, error) {
+	var language *string
+	if opts.Language != "" {
+		language = &opts.Language
+	}
+	return m.enqueue(id, stagingDir, language, epubSHA256, dedupKey, nil, &opts)
+}
+
+func (m *Manager) enqueue(id, stagingDir string, language *string, epubSHA256, dedupKey string, local *LocalInputs, opts *generate.Options) (Snapshot, error) {
 	m.mu.Lock()
 	if snap, ok, err := m.reuseDuplicateLocked(dedupKey); ok || err != nil {
 		m.mu.Unlock()
@@ -298,6 +329,7 @@ func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSH
 
 	now := float64(time.Now().UnixNano()) / 1e9
 	job := &Job{
+		Kind:       KindAlign,
 		ID:         id,
 		Language:   language,
 		EPUBSHA256: epubSHA256,
@@ -307,6 +339,11 @@ func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSH
 		State:      StateQueued,
 		Local:      local,
 		DedupKey:   dedupKey,
+	}
+	if opts != nil {
+		job.Kind = KindGenerate
+		job.Options = opts
+		job.Generation = &generate.Progress{Preview: opts.Preview}
 	}
 	if err := writeJobFile(stagingDir, job); err != nil {
 		return Snapshot{}, err
@@ -513,6 +550,12 @@ func (m *Manager) restore() error {
 		if m.JobDir(job.ID) != full {
 			continue
 		}
+		if job.Kind == "" {
+			job.Kind = KindAlign
+		}
+		if job.Kind == KindGenerate && (job.Options == nil || job.Generation == nil) {
+			continue
+		}
 		m.jobs[job.ID] = &job
 		restored = append(restored, &job)
 	}
@@ -533,7 +576,7 @@ func (m *Manager) restore() error {
 	defer m.mu.Unlock()
 	for _, job := range restored {
 		if IsActive(job.State) {
-			if _, err := os.Stat(m.ResultPath(job.ID)); err == nil {
+			if _, err := os.Stat(m.ResultPath(job.ID, job.Kind)); err == nil {
 				_ = m.saveLocked(job, StateDone)
 			} else if job.State == StatePausing {
 				_ = m.saveLocked(job, StatePaused)
@@ -560,8 +603,8 @@ func (m *Manager) saveLocked(job *Job, newState string) error {
 	if newState == StateRunning && job.StartedAt == nil {
 		job.StartedAt = &now
 	}
-	if newState == StateDone {
-		if hdr, err := transcript.ReadHeader(m.ResultPath(job.ID)); err == nil {
+	if newState == StateDone && job.Kind != KindGenerate {
+		if hdr, err := transcript.ReadHeader(m.ResultPath(job.ID, job.Kind)); err == nil {
 			job.Alignment = hdr.Alignment
 			job.DurationMS = hdr.DurationMS
 			if job.SavedMS == 0 {
@@ -619,6 +662,9 @@ func (m *Manager) snapshotLocked(job *Job) Snapshot {
 	if job.State == StateDone {
 		p := 100.0
 		percent = &p
+	} else if g := job.Generation; g != nil && g.Clips > 0 {
+		p := math.Round(float64(g.Completed)*10000/float64(g.Clips)) / 100
+		percent = &p
 	} else if job.DurationMS > 0 {
 		p := math.Min(100.0, math.Round(float64(job.SavedMS)*10000.0/float64(job.DurationMS))/100.0)
 		percent = &p
@@ -667,6 +713,9 @@ func (m *Manager) snapshotLocked(job *Job) Snapshot {
 	}
 
 	return Snapshot{
+		Kind:            job.Kind,
+		ResultType:      resultType(job.Kind),
+		Generation:      job.Generation,
 		ID:              job.ID,
 		State:           job.State,
 		Stage:           stage,
@@ -772,7 +821,7 @@ func (m *Manager) jobInputs(job *Job) (string, audio.Source, []FileVersion) {
 	return filepath.Join(dir, "book.epub"), audio.Source{Tracks: tracks}, nil
 }
 
-func (m *Manager) runJob(ctx context.Context, job *Job) {
+func (m *Manager) runAlignment(ctx context.Context, job *Job) error {
 	dir := m.JobDir(job.ID)
 	epubPath, src, versions := m.jobInputs(job)
 
@@ -785,7 +834,6 @@ func (m *Manager) runJob(ctx context.Context, job *Job) {
 		m.mu.Unlock()
 	})
 
-	slog.Info("job started", "job", job.ID)
 	prog := &jobProgress{mgr: m, job: job}
 	_, _, err := RunPipeline(ctx, PipelineConfig{
 		EPUBPath:         epubPath,
@@ -795,13 +843,44 @@ func (m *Manager) runJob(ctx context.Context, job *Job) {
 		Language:         job.Language,
 		DefaultLanguage:  m.cfg.Language,
 		ChunkSeconds:     m.cfg.ChunkSeconds,
-		OutputPath:       m.ResultPath(job.ID),
+		OutputPath:       m.ResultPath(job.ID, job.Kind),
 		EmissionsDir:     filepath.Join(dir, "emissions"),
 		Engine:           m.cfg.Engine,
 		Provider:         m.cfg.Provider,
 		Gate:             gate,
 		Progress:         prog,
 	})
+
+	return err
+}
+
+func (m *Manager) runGeneration(ctx context.Context, job *Job) error {
+	var fallback string
+	if m.cfg.Language != nil {
+		fallback = *m.cfg.Language
+	}
+	dir := m.JobDir(job.ID)
+	return m.cfg.OpenAI.Run(ctx, dir, *job.Options, fallback, job.Generation.Usage, func(stage, lang string, p generate.Progress) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.activeStage = stage
+		job.Language = &lang
+		job.Generation = &p
+		now := float64(time.Now().UnixNano()) / 1e9
+		job.UpdatedAt = &now
+		m.notifyLocked()
+		return writeJobFile(dir, job)
+	})
+}
+
+func (m *Manager) runJob(ctx context.Context, job *Job) {
+	slog.Info("job started", "job", job.ID, "kind", job.Kind)
+	var err error
+	if job.Kind == KindGenerate {
+		err = m.runGeneration(ctx, job)
+	} else {
+		err = m.runAlignment(ctx, job)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -826,8 +905,11 @@ func (m *Manager) runJob(ctx context.Context, job *Job) {
 		}
 		return
 	}
-	slog.Error("transcription job failed", "job", job.ID, "err", err)
+	slog.Error("job failed", "job", job.ID, "err", err)
 	msg := "Unable to process book. Check the files and server logs."
+	if job.Kind == KindGenerate {
+		msg = err.Error()
+	}
 	job.Error = &msg
 	_ = m.saveLocked(job, StateFailed)
 }

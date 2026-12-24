@@ -12,6 +12,9 @@ tracks in order) and it gives you back one of two things:
 - a standalone EPUB 3 with the audio inside and word-by-word highlighting,
   which plays read-along in Liseur, Thorium and other EPUB 3 readers.
 
+If you only have the EPUB, liseur-narrate can use OpenAI to read it aloud
+and save a chaptered `.m4b` with a narrator and character voices.
+
 Your original EPUB and recording are never modified. Liseur Sync explains
 [why it keeps them separate](https://chmouel.github.io/liseur-sync/narrate/#why-separate).
 
@@ -28,7 +31,7 @@ docker compose up -d
 curl http://127.0.0.1:8765/healthz
 ```
 
-The first book in a new language downloads that language's model (about
+The first alignment in a new language downloads that language's model (about
 76 MB) into the `narrate-models` volume. Jobs and their checkpoints live in
 `narrate-data`, so a restart picks up where it stopped.
 
@@ -41,7 +44,7 @@ docker run --rm -p 127.0.0.1:8765:8765 \
   ghcr.io/chmouel/liseur-narrate:latest serve --bind 0.0.0.0 --port 8765
 ```
 
-To run fully offline, put the models in `/data/cache/liseur-narrate/models/`
+To align books fully offline, put the models in `/data/cache/liseur-narrate/models/`
 (or mount one at `/model` with `-e LISEUR_MODEL_DIR=/model`) and set
 `-e LISEUR_ALLOW_DOWNLOAD=0`.
 
@@ -59,6 +62,20 @@ go build -o liseur-narrate ./cmd/liseur-narrate
 Models download on first use, are checked against their SHA-256, and stay in
 `${XDG_CACHE_HOME:-~/.cache}/liseur-narrate/models/`. Run `scripts/setup` to
 fetch French and English up front.
+
+## Generate an audiobook
+
+Set `OPENAI_API_KEY` in the server environment. Generation sends the text to
+OpenAI and uses your paid API account. Try a preview of up to 500 words or
+2,500 characters before recording the whole book.
+
+```sh
+scripts/audiobook --language fr-FR --preview Book.epub
+scripts/audiobook --language fr-FR Book.epub
+```
+
+Use `--single-voice` for one narrator. The [usage guide](docs/USAGE.md#generate-an-audiobook)
+covers voice choices, Docker setup and resuming a job.
 
 ## Narrate a book
 

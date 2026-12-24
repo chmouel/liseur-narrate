@@ -3,7 +3,7 @@ info:
   title: Liseur Narrate
   version: 1.0.0
   description: |
-    Align an audiobook with its EPUB on a trusted network. There is no TLS.
+    Align a recording with an EPUB or generate an audiobook on a trusted network. There is no TLS.
 
     Pairing: until a client calls POST /pair, every request is allowed. The first
     POST /pair returns a token; after that, TCP requests other than /healthz,
@@ -95,6 +95,54 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Mismatch' }
         '500': { $ref: '#/components/responses/Error' }
+        '507': { $ref: '#/components/responses/Error' }
+  /jobs/generate:
+    post:
+      operationId: generateAudiobook
+      summary: Generate a chaptered M4B using the server's OpenAI account
+      parameters:
+        - name: language
+          in: query
+          schema: { type: string, example: fr-FR }
+        - name: narrator
+          in: query
+          schema: { type: string, enum: [alloy, ash, coral, echo, sage, shimmer, ballad], default: alloy }
+        - name: single_voice
+          in: query
+          description: Skip character analysis.
+          schema: { type: integer, enum: [0, 1], default: 0 }
+        - name: preview
+          in: query
+          description: Limit generation to the first 500 words or 2,500 characters, whichever comes first.
+          schema: { type: integer, enum: [0, 1], default: 0 }
+        - $ref: '#/components/parameters/Wait'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [epub]
+              properties:
+                epub: { type: string, format: binary }
+                voices:
+                  type: string
+                  format: binary
+                  description: JSON file mapping character IDs or names to voice IDs, up to 64 KiB.
+      responses:
+        '202': { $ref: '#/components/responses/Status' }
+        '200':
+          description: Generated M4B when wait=1
+          content:
+            audio/mp4:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Unavailable' }
+        '413': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
         '507': { $ref: '#/components/responses/Error' }
   /jobs/local:
     post:
@@ -191,9 +239,9 @@ paths:
       - $ref: '#/components/parameters/JobId'
     get:
       operationId: getTranscript
-      summary: Download the completed transcript or a narrated EPUB
+      summary: Download the transcript, narrated EPUB or generated M4B
       description: >-
-        With format=epub, returns a standalone EPUB 3 with word-level media
+        Generation jobs return audio/mp4. For alignment jobs, format=epub returns a standalone EPUB 3 with word-level media
         overlays and the recording embedded, built on first request from the
         job's original files and reused until the job expires. Local-file jobs
         can only be exported over the Unix socket.
@@ -201,11 +249,11 @@ paths:
         - $ref: '#/components/parameters/Wait'
         - name: format
           in: query
-          schema: { type: string, enum: [narrate, epub], default: narrate }
+          schema: { type: string, enum: [narrate, epub, m4b] }
       responses:
         '401': { $ref: '#/components/responses/Error' }
         '200':
-          description: The .narrate file, or the narrated EPUB with format=epub
+          description: The generated M4B, .narrate file or narrated EPUB
           headers:
             Location:
               schema: { type: string }
@@ -227,6 +275,8 @@ paths:
               description: Semicolon-separated export warnings, such as exceeding Liseur's cue limit (format=epub)
           content:
             application/octet-stream:
+              schema: { type: string, format: binary }
+            audio/mp4:
               schema: { type: string, format: binary }
             application/epub+zip:
               schema: { type: string, format: binary }
@@ -338,17 +388,34 @@ components:
     Job:
       type: object
       description: Unix timestamps are in seconds. Audio positions are in milliseconds.
-      required: [id, state, stage, language, epub_sha256, created_at, updated_at, queued_at,
+      required: [id, kind, result_type, state, stage, language, epub_sha256, created_at, updated_at, queued_at,
                  started_at, expires_at, queue_position, saved_ms, duration_ms, progress_percent,
                  speed_x, eta_seconds, wait_reason, alignment, error_code, error, links]
       properties:
         id: { type: string, pattern: '^[a-f0-9]{32}$' }
+        kind: { type: string, enum: [align, generate] }
+        result_type: { type: string, enum: [narrate, m4b] }
+        generation:
+          type: object
+          properties:
+            preview: { type: boolean }
+            chapter: { type: integer }
+            chapters: { type: integer }
+            completed_clips: { type: integer }
+            clips: { type: integer }
+            warnings: { type: array, items: { type: string } }
+            usage:
+              type: object
+              properties:
+                input_tokens: { type: integer }
+                output_tokens: { type: integer }
+                audio_output_tokens: { type: integer }
         state:
           type: string
           enum: [queued, running, pausing, paused, done, failed, mismatch]
         stage:
           type: [string, 'null']
-          enum: [preparing, checking, transcribing, aligning, null]
+          enum: [preparing, checking, transcribing, aligning, analyzing, rendering, packaging, null]
         language: { type: [string, 'null'] }
         epub_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
         created_at: { type: number }
@@ -368,7 +435,7 @@ components:
           type: [number, 'null']
           minimum: 0
           maximum: 100
-          description: Audio checkpoint progress. Only state done guarantees a result.
+          description: Audio checkpoint or completed clip progress. Only state done guarantees a result.
         speed_x: { type: [number, 'null'], description: Audio seconds per elapsed second since resume. }
         eta_seconds: { type: [integer, 'null'], description: Estimated remaining transcription time excluding alignment. }
         wait_reason: { type: [string, 'null'], description: Temporary load delay. Processing resumes automatically. }

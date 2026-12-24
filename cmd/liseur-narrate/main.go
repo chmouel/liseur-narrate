@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/chmouel/liseur-narrate/internal/ctc"
+	"github.com/chmouel/liseur-narrate/internal/generate"
 	"github.com/chmouel/liseur-narrate/internal/jobs"
 	"github.com/chmouel/liseur-narrate/internal/server"
 )
@@ -111,6 +112,9 @@ func runServe(args []string) error {
 	retention := fs.Duration("retention", 24*time.Hour, "Retention duration for finished, failed, and mismatched jobs (paused jobs never expire)")
 	language := fs.String("language", "", "Default fallback language code (e.g. fr, en, it, es)")
 	allowDownload := fs.Bool("allow-download", envAllowDownload(), "Download missing language models on demand")
+	textModel := fs.String("text-model", "gpt-6-luna", "OpenAI character analysis model")
+	audioModel := fs.String("audio-model", "gpt-audio-1.5", "OpenAI Chat Completions audio model")
+	instruction := fs.String("narration-instruction", "", "Additional audiobook delivery instruction")
 	verbose := fs.Bool("verbose", false, "Log stage transitions, per-chunk progress/speed, and alignment summary")
 	fs.BoolVar(verbose, "v", false, "Shorthand for --verbose")
 
@@ -161,6 +165,12 @@ func runServe(args []string) error {
 		CPULimit:     *cpuLimit,
 		Retention:    *retention,
 		Provider:     modelProvider{mgr: models},
+		OpenAI: generate.Client{
+			APIKey:      strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
+			TextModel:   *textModel,
+			AudioModel:  *audioModel,
+			Instruction: *instruction,
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-# Minimal static FFmpeg/ffprobe (audio decoders + raw PCM muxer only).
+# Minimal static FFmpeg/ffprobe (audio decoding and AAC audiobook export).
 FROM debian:trixie-slim AS ffmpeg
 
 ARG FFMPEG_VERSION=7.1
@@ -22,8 +22,9 @@ RUN ./configure \
         --disable-shared --enable-static --disable-programs \
         --enable-ffmpeg --enable-ffprobe --disable-ffplay \
         --disable-hwaccels --disable-vulkan --disable-iconv --disable-devices \
-        --disable-encoders --enable-encoder=pcm_s16le \
-        --disable-muxers --enable-muxer=pcm_s16le \
+        --enable-zlib \
+        --disable-encoders --enable-encoder=pcm_s16le,aac \
+        --disable-muxers --enable-muxer=pcm_s16le,mp4 \
         --extra-ldflags="-static" \
  && make -j"$(nproc)" ffmpeg ffprobe \
  && strip ffmpeg ffprobe \

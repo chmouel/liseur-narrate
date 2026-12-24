@@ -54,7 +54,7 @@ func (m *Manager) Export(ctx context.Context, id string, opts ExportOptions) (me
 		m.mu.Unlock()
 		return mediaoverlay.Result{}, ErrNotFound
 	}
-	if job.State != StateDone {
+	if job.State != StateDone || job.Kind == KindGenerate {
 		m.mu.Unlock()
 		return mediaoverlay.Result{}, fmt.Errorf("%w: job is %s", ErrInvalidState, job.State)
 	}
@@ -160,7 +160,7 @@ func (m *Manager) buildExport(ctx context.Context, job *Job) (mediaoverlay.Resul
 	res, err := mediaoverlay.Build(ctx, mediaoverlay.Inputs{
 		EPUBPath:       epubPath,
 		Audio:          src,
-		TranscriptPath: m.ResultPath(job.ID),
+		TranscriptPath: m.ResultPath(job.ID, job.Kind),
 		TempDir:        dir,
 	}, tmp)
 	if err == nil {

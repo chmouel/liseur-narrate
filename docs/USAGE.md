@@ -34,6 +34,9 @@ Flags:
 - `--cpu-limit` (default `90`, `0` disables): Pause chunk scheduling above system CPU busy percent
 - `--retention` (default `24h`): Retention duration for finished, failed, and mismatched jobs. Paused jobs never expire; resume or delete them yourself
 - `--language` (optional): Default fallback language code (e.g. `fr`, `en`, `it`, `es`)
+- `--text-model` (default `gpt-6-luna`) for character analysis via OpenAI Responses
+- `--audio-model` (default `gpt-audio-1.5`) for WAV speech via OpenAI Chat Completions
+- `--narration-instruction` (optional) for delivery guidance shared by all speakers
 - `--allow-download` (default `true`, env `LISEUR_ALLOW_DOWNLOAD=0` disables): Download missing language models on demand
 - `-v`, `--verbose`: Log stage transitions, per-chunk progress/speed, and alignment summary to stderr
 
@@ -45,6 +48,7 @@ Endpoints:
 - `GET /openapi.yaml`
 - `POST /pair` (first caller gets the pairing token; later calls get `409 already_paired`)
 - `POST /jobs` (multipart fields: `epub` + `m4b`, or `epub` + repeated `tracks`; optional `?language=fr-FR&wait=1`)
+- `POST /jobs/generate` (multipart `epub` and optional `voices` JSON file)
 - `POST /jobs/local` (Unix socket only; JSON body `{"epub":"...","m4b":"..."}` or `{"epub":"...","tracks":[...]}`)
 - `GET /jobs/{id}`
 - `GET /jobs/{id}/events` (SSE stream)
@@ -66,6 +70,73 @@ submission starts a fresh job.
 
 A new job is refused with `507 insufficient_storage` when accepting it would
 leave less than 1 GiB free on the data disk.
+
+## Generate an audiobook
+
+Set `OPENAI_API_KEY` in the server environment before starting it. In Compose,
+add `OPENAI_API_KEY: ${OPENAI_API_KEY}` under the service's `environment` and
+export the key on the host. Anyone who can submit jobs can spend money on that
+account. Keep the server private. Alignment works without a key.
+
+The server sends book text to OpenAI. Previews also incur charges. Listen to a
+preview of up to 500 words or 2,500 characters before generating a whole book.
+The plan preserves the EPUB text, but the speech model can change words, and
+its own transcript cannot verify the recording. See
+[OpenAI's audio pricing](https://developers.openai.com/api/docs/models/gpt-audio-1.5).
+
+The helper needs Bash, curl and jq. It uses `LISEUR_NARRATE_URL` and
+`LISEUR_NARRATE_TOKEN` like `scripts/narrate`.
+
+```sh
+scripts/audiobook --language fr-FR --preview Book.epub
+scripts/audiobook --language fr-FR Book.epub
+scripts/audiobook --single-voice --language en-GB -o English.m4b Book.epub
+printf '%s\n' '{"Claire":"coral","Paul":"echo"}' > voices.json
+scripts/audiobook --narrator sage --voices voices.json Book.epub
+scripts/audiobook --job JOB_ID
+```
+
+The default filenames are `Book-preview.m4b` and `Book.m4b`. When following
+a job, the helper uses its ID as the base name. Use `-o` for another file or
+directory. EPUB 2 and 3 text books work. Each nonempty spine document becomes
+one chapter. You can later align the M4B with the original EPUB as a separate job.
+
+The server uses the requested language, then the EPUB language, then the
+server's `--language`, falling back to French. The default narrator is `alloy`.
+The other voices are `ash`, `coral`, `echo`, `sage`, `shimmer` and `ballad`.
+Use a character's ID, name or alias in the JSON file. The server keeps these
+overrides on resume. Single voice skips analysis entirely.
+
+The equivalent HTTP upload returns a job snapshot. Omit `voices` for automatic
+casting. Set `single_voice=1` for narration only, or `wait=1` to download the
+M4B directly.
+
+```sh
+url=http://127.0.0.1:8765
+curl -fsS -F epub=@Book.epub -F voices=@voices.json \
+  "$url/jobs/generate?language=fr-FR&preview=1&narrator=alloy"
+```
+
+Status and events include `kind: generate`, `result_type: m4b` and a
+`generation` object with the chapter, clip counts, warnings and cumulative
+token usage reported by OpenAI. Audio output tokens are part of the output
+total. The helper prints the job ID and progress. Stopping the helper leaves
+the server running. To interrupt or continue generation, use the same job ID.
+
+```sh
+id=JOB_ID
+curl -fsS -X POST "$url/jobs/$id/pause"
+curl -fsS -X POST "$url/jobs/$id/resume"
+scripts/audiobook --job "$id" -o Book.m4b
+```
+
+Resume failed jobs before they expire. A new upload after failure starts over.
+The server keeps the cast and source segments in `job-<id>/plan.json`.
+Each WAV in `clips/` has a JSON file with its request, transcript and usage.
+Resuming reuses matching clips and completed analysis. Changing the audio
+model or narration instruction makes the server record the affected clips
+again. Allow space for both the WAVs and a temporary uncompressed copy.
+Delete the job to remove these files early.
 
 ## Narrated EPUB
 
