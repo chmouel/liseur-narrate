@@ -201,43 +201,49 @@ var analysisSchema = json.RawMessage(`{
  }
 }`)
 
-func (c Client) analyze(ctx context.Context, language, preceding string, cast []character, block []paragraph, usage *Usage) (*analysis, error) {
-	input, err := json.Marshal(map[string]any{"language": language, "preceding": preceding, "cast": cast, "paragraphs": block})
+func (c Client) structured(ctx context.Context, name, prompt string, schema json.RawMessage, input any, usage *Usage) (json.RawMessage, error) {
+	raw, err := json.Marshal(input)
 	if err != nil {
 		return nil, err
 	}
 	payload := map[string]any{
-		"model":        c.TextModel,
-		"instructions": analyzePrompt,
-		"input":        string(input),
-		"store":        false,
-		"text": map[string]any{"format": map[string]any{
-			"type": "json_schema", "name": "dialogue", "strict": true, "schema": analysisSchema,
-		}},
+		"model": c.TextModel, "instructions": prompt, "input": string(raw), "store": false,
+		"text": map[string]any{"format": map[string]any{"type": "json_schema", "name": name, "strict": true, "schema": schema}},
 	}
-	for range 2 {
-		var reply struct {
-			Status string
-			Output []struct{ Content []struct{ Type, Text string } }
-			Usage  json.RawMessage
-		}
-		if err := c.post(ctx, "responses", payload, &reply); err != nil {
-			return nil, err
-		}
-		usage.add(reply.Usage)
-		if reply.Status == "failed" {
-			return nil, errors.New("OpenAI analysis failed")
-		}
-		if reply.Status != "completed" {
-			continue
-		}
+	var reply struct {
+		Status string
+		Output []struct{ Content []struct{ Type, Text string } }
+		Usage  json.RawMessage
+	}
+	if err := c.post(ctx, "responses", payload, &reply); err != nil {
+		return nil, err
+	}
+	usage.add(reply.Usage)
+	if reply.Status == "failed" {
+		return nil, errors.New("OpenAI " + name + " failed")
+	}
+	if reply.Status == "completed" {
 		for _, item := range reply.Output {
 			for _, content := range item.Content {
-				var a analysis
-				if content.Type == "output_text" && json.Unmarshal([]byte(content.Text), &a) == nil && a.valid(block) {
-					return &a, nil
+				if content.Type == "output_text" && json.Valid([]byte(content.Text)) {
+					return json.RawMessage(content.Text), nil
 				}
 			}
+		}
+	}
+	return nil, nil
+}
+
+func (c Client) analyze(ctx context.Context, language, preceding string, cast []character, block []paragraph, usage *Usage) (*analysis, error) {
+	input := map[string]any{"language": language, "preceding": preceding, "cast": cast, "paragraphs": block}
+	for range 2 {
+		raw, err := c.structured(ctx, "dialogue", analyzePrompt, analysisSchema, input, usage)
+		if err != nil {
+			return nil, err
+		}
+		var a analysis
+		if json.Unmarshal(raw, &a) == nil && a.valid(block) {
+			return &a, nil
 		}
 	}
 	return nil, nil

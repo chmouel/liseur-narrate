@@ -256,12 +256,12 @@ func Build(ctx context.Context, in Inputs, w io.Writer) (Result, error) {
 	}
 	replaced[arch.OPF] = doc.bytes()
 
-	return res, writeArchive(w, arch, replaced, func(zw *zip.Writer) error {
-		if err := writeEntry(zw, cssPath, zip.Deflate, strings.NewReader(overlayCSS)); err != nil {
+	return res, arch.Write(w, replaced, func(zw *zip.Writer) error {
+		if err := epub.WriteEntry(zw, cssPath, zip.Deflate, strings.NewReader(overlayCSS)); err != nil {
 			return err
 		}
 		for _, href := range order {
-			if err := writeEntry(zw, smilPaths[href], zip.Deflate, strings.NewReader(string(smils[href]))); err != nil {
+			if err := epub.WriteEntry(zw, smilPaths[href], zip.Deflate, strings.NewReader(string(smils[href]))); err != nil {
 				return err
 			}
 		}
@@ -270,7 +270,7 @@ func Build(ctx context.Context, in Inputs, w io.Writer) (Result, error) {
 			if err != nil {
 				return err
 			}
-			err = writeEntry(zw, t.name, zip.Store, f)
+			err = epub.WriteEntry(zw, t.name, zip.Store, f)
 			f.Close()
 			if err != nil {
 				return err
@@ -388,49 +388,6 @@ func removeTranscoded(rs []audioResource) {
 			_ = os.Remove(r.src)
 		}
 	}
-}
-
-// writeArchive writes mimetype first and stored, then every original entry
-// (replaced ones re-compressed, others copied as is), then extra entries.
-func writeArchive(w io.Writer, arch *epub.Archive, replaced map[string][]byte, extra func(*zip.Writer) error) error {
-	zw := zip.NewWriter(w)
-	if err := writeEntry(zw, "mimetype", zip.Store, strings.NewReader("application/epub+zip")); err != nil {
-		return err
-	}
-	for _, f := range arch.Files() {
-		// Calibre stores directories as deflated entries with a few payload
-		// bytes, which zip.Writer refuses to copy. EPUB needs none of them.
-		if f.Name == "mimetype" || strings.HasSuffix(f.Name, "/") {
-			continue
-		}
-		if b, ok := replaced[f.Name]; ok {
-			if err := writeEntry(zw, f.Name, zip.Deflate, strings.NewReader(string(b))); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := zw.Copy(f); err != nil {
-			return err
-		}
-	}
-	if err := extra(zw); err != nil {
-		return err
-	}
-	return zw.Close()
-}
-
-func writeEntry(zw *zip.Writer, name string, method uint16, r io.Reader) error {
-	fh := &zip.FileHeader{Name: name, Method: method}
-	// A modification time adds a ZIP extra field, which EPUB forbids on mimetype.
-	if name != "mimetype" {
-		fh.Modified = time.Now()
-	}
-	fw, err := zw.CreateHeader(fh)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(fw, r)
-	return err
 }
 
 // resourceDir picks a directory next to the package document that holds

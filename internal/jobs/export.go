@@ -54,7 +54,7 @@ func (m *Manager) Export(ctx context.Context, id string, opts ExportOptions) (me
 		m.mu.Unlock()
 		return mediaoverlay.Result{}, ErrNotFound
 	}
-	if job.State != StateDone || job.Kind == KindGenerate {
+	if job.State != StateDone || job.Kind != KindAlign {
 		m.mu.Unlock()
 		return mediaoverlay.Result{}, fmt.Errorf("%w: job is %s", ErrInvalidState, job.State)
 	}

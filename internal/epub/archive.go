@@ -3,11 +3,13 @@ package epub
 import (
 	"archive/zip"
 	"fmt"
+	"io"
 	"path"
 	"strings"
+	"time"
 )
 
-// Archive is an opened EPUB for read-only access by exporters.
+// Archive is an opened EPUB for use by exporters.
 type Archive struct {
 	zr   *zip.ReadCloser
 	arch *epubArchive
@@ -65,4 +67,49 @@ func (a *Archive) Spine() ([]string, error) {
 		return nil, fmt.Errorf("invalid EPUB package %q: %w", a.OPF, err)
 	}
 	return spineDocuments(a.arch, pkg, a.OPF), nil
+}
+
+// Write writes mimetype first and stored, then every original entry
+// (replaced ones re-compressed, others copied as is), then extra entries.
+func (arch *Archive) Write(w io.Writer, replaced map[string][]byte, extra func(*zip.Writer) error) error {
+	zw := zip.NewWriter(w)
+	if err := WriteEntry(zw, "mimetype", zip.Store, strings.NewReader("application/epub+zip")); err != nil {
+		return err
+	}
+	for _, f := range arch.Files() {
+		// Calibre stores directories as deflated entries with a few payload
+		// bytes, which zip.Writer refuses to copy. EPUB needs none of them.
+		if f.Name == "mimetype" || strings.HasSuffix(f.Name, "/") {
+			continue
+		}
+		if b, ok := replaced[f.Name]; ok {
+			if err := WriteEntry(zw, f.Name, zip.Deflate, strings.NewReader(string(b))); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := zw.Copy(f); err != nil {
+			return err
+		}
+	}
+	if extra != nil {
+		if err := extra(zw); err != nil {
+			return err
+		}
+	}
+	return zw.Close()
+}
+
+func WriteEntry(zw *zip.Writer, name string, method uint16, r io.Reader) error {
+	fh := &zip.FileHeader{Name: name, Method: method}
+	// A modification time adds a ZIP extra field, which EPUB forbids on mimetype.
+	if name != "mimetype" {
+		fh.Modified = time.Now()
+	}
+	fw, err := zw.CreateHeader(fh)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(fw, r)
+	return err
 }

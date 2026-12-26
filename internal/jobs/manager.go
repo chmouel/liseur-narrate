@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	KindAlign    = "align"
-	KindGenerate = "generate"
+	KindAlign     = "align"
+	KindGenerate  = "generate"
+	KindTranslate = "translate"
 
 	StateQueued   = "queued"
 	StateRunning  = "running"
@@ -60,52 +61,55 @@ type LocalInputs struct {
 
 // Job is the persistent job record stored in <job-dir>/job.json.
 type Job struct {
-	Kind       string             `json:"kind"`
-	Options    *generate.Options  `json:"options,omitempty"`
-	Generation *generate.Progress `json:"generation,omitempty"`
-	ID         string             `json:"id"`
-	Language   *string            `json:"language"`
-	EPUBSHA256 string             `json:"epub_sha256"`
-	CreatedAt  float64            `json:"created_at"`
-	State      string             `json:"state"`
-	SavedMS    int64              `json:"saved_ms"`
-	DurationMS int64              `json:"duration_ms"`
-	ExpiresAt  *float64           `json:"expires_at"`
-	Error      *string            `json:"error"`
-	UpdatedAt  *float64           `json:"updated_at"`
-	QueuedAt   *float64           `json:"queued_at"`
-	StartedAt  *float64           `json:"started_at"`
-	Alignment  *alignment.Summary `json:"alignment"`
-	Local      *LocalInputs       `json:"local,omitempty"`
-	DedupKey   string             `json:"dedup_key,omitempty"`
+	TranslationOptions *generate.TranslationOptions  `json:"translation_options,omitempty"`
+	Translation        *generate.TranslationProgress `json:"translation,omitempty"`
+	Kind               string                        `json:"kind"`
+	Options            *generate.Options             `json:"options,omitempty"`
+	Generation         *generate.Progress            `json:"generation,omitempty"`
+	ID                 string                        `json:"id"`
+	Language           *string                       `json:"language"`
+	EPUBSHA256         string                        `json:"epub_sha256"`
+	CreatedAt          float64                       `json:"created_at"`
+	State              string                        `json:"state"`
+	SavedMS            int64                         `json:"saved_ms"`
+	DurationMS         int64                         `json:"duration_ms"`
+	ExpiresAt          *float64                      `json:"expires_at"`
+	Error              *string                       `json:"error"`
+	UpdatedAt          *float64                      `json:"updated_at"`
+	QueuedAt           *float64                      `json:"queued_at"`
+	StartedAt          *float64                      `json:"started_at"`
+	Alignment          *alignment.Summary            `json:"alignment"`
+	Local              *LocalInputs                  `json:"local,omitempty"`
+	DedupKey           string                        `json:"dedup_key,omitempty"`
 }
 
 // Snapshot is the public JSON view of a Job matching openapi.yaml.
 type Snapshot struct {
-	Kind            string             `json:"kind"`
-	ResultType      string             `json:"result_type"`
-	Generation      *generate.Progress `json:"generation,omitempty"`
-	ID              string             `json:"id"`
-	State           string             `json:"state"`
-	Stage           *string            `json:"stage"`
-	Language        *string            `json:"language"`
-	EPUBSHA256      string             `json:"epub_sha256"`
-	CreatedAt       float64            `json:"created_at"`
-	UpdatedAt       *float64           `json:"updated_at"`
-	QueuedAt        *float64           `json:"queued_at"`
-	StartedAt       *float64           `json:"started_at"`
-	ExpiresAt       *float64           `json:"expires_at"`
-	QueuePosition   *int               `json:"queue_position"`
-	SavedMS         int64              `json:"saved_ms"`
-	DurationMS      int64              `json:"duration_ms"`
-	ProgressPercent *float64           `json:"progress_percent"`
-	SpeedX          *float64           `json:"speed_x"`
-	ETASeconds      *int               `json:"eta_seconds"`
-	WaitReason      *string            `json:"wait_reason"`
-	Alignment       *alignment.Summary `json:"alignment"`
-	ErrorCode       *string            `json:"error_code"`
-	Error           *string            `json:"error"`
-	Links           map[string]string  `json:"links"`
+	Translation     *generate.TranslationProgress `json:"translation,omitempty"`
+	Kind            string                        `json:"kind"`
+	ResultType      string                        `json:"result_type"`
+	Generation      *generate.Progress            `json:"generation,omitempty"`
+	ID              string                        `json:"id"`
+	State           string                        `json:"state"`
+	Stage           *string                       `json:"stage"`
+	Language        *string                       `json:"language"`
+	EPUBSHA256      string                        `json:"epub_sha256"`
+	CreatedAt       float64                       `json:"created_at"`
+	UpdatedAt       *float64                      `json:"updated_at"`
+	QueuedAt        *float64                      `json:"queued_at"`
+	StartedAt       *float64                      `json:"started_at"`
+	ExpiresAt       *float64                      `json:"expires_at"`
+	QueuePosition   *int                          `json:"queue_position"`
+	SavedMS         int64                         `json:"saved_ms"`
+	DurationMS      int64                         `json:"duration_ms"`
+	ProgressPercent *float64                      `json:"progress_percent"`
+	SpeedX          *float64                      `json:"speed_x"`
+	ETASeconds      *int                          `json:"eta_seconds"`
+	WaitReason      *string                       `json:"wait_reason"`
+	Alignment       *alignment.Summary            `json:"alignment"`
+	ErrorCode       *string                       `json:"error_code"`
+	Error           *string                       `json:"error"`
+	Links           map[string]string             `json:"links"`
 }
 
 // Config configures the persistent job manager.
@@ -200,6 +204,9 @@ func (m *Manager) JobDir(id string) string {
 }
 
 func resultType(kind string) string {
+	if kind == KindTranslate {
+		return "epub"
+	}
 	if kind == KindGenerate {
 		return "m4b"
 	}
@@ -207,6 +214,9 @@ func resultType(kind string) string {
 }
 
 func (m *Manager) ResultPath(id, kind string) string {
+	if kind == KindTranslate {
+		return filepath.Join(m.JobDir(id), "translated.epub")
+	}
 	return filepath.Join(m.JobDir(id), "book."+resultType(kind))
 }
 
@@ -305,7 +315,11 @@ func (m *Manager) notifyLocked() {
 // When dedupKey matches a queued, running, or paused job, the staging directory
 // is discarded and that job is returned instead (a paused one is resumed).
 func (m *Manager) Enqueue(id string, stagingDir string, language *string, epubSHA256, dedupKey string, local *LocalInputs) (Snapshot, error) {
-	return m.enqueue(id, stagingDir, language, epubSHA256, dedupKey, local, nil)
+	return m.enqueue(stagingDir, &Job{
+		ID: id, Kind: KindAlign, Language: language,
+		EPUBSHA256: epubSHA256, DedupKey: dedupKey,
+		Local: local,
+	})
 }
 
 func (m *Manager) EnqueueGeneration(id, stagingDir, epubSHA256, dedupKey string, opts generate.Options) (Snapshot, error) {
@@ -313,12 +327,27 @@ func (m *Manager) EnqueueGeneration(id, stagingDir, epubSHA256, dedupKey string,
 	if opts.Language != "" {
 		language = &opts.Language
 	}
-	return m.enqueue(id, stagingDir, language, epubSHA256, dedupKey, nil, &opts)
+	return m.enqueue(stagingDir, &Job{
+		ID: id, Kind: KindGenerate, Language: language,
+		EPUBSHA256: epubSHA256, DedupKey: dedupKey,
+		Options:    &opts,
+		Generation: &generate.Progress{Preview: opts.Preview},
+	})
 }
 
-func (m *Manager) enqueue(id, stagingDir string, language *string, epubSHA256, dedupKey string, local *LocalInputs, opts *generate.Options) (Snapshot, error) {
+func (m *Manager) EnqueueTranslation(id, stagingDir, epubSHA256, dedupKey string, opts generate.TranslationOptions) (Snapshot, error) {
+	return m.enqueue(stagingDir, &Job{
+		ID: id, Kind: KindTranslate, Language: &opts.Language,
+		EPUBSHA256: epubSHA256, DedupKey: dedupKey,
+		TranslationOptions: &opts,
+		Translation:        &generate.TranslationProgress{Preview: opts.Preview, Quality: opts.Quality},
+	})
+}
+
+func (m *Manager) enqueue(stagingDir string, job *Job) (Snapshot, error) {
+	id := job.ID
 	m.mu.Lock()
-	if snap, ok, err := m.reuseDuplicateLocked(dedupKey); ok || err != nil {
+	if snap, ok, err := m.reuseDuplicateLocked(job.DedupKey); ok || err != nil {
 		m.mu.Unlock()
 		if ok {
 			_ = os.RemoveAll(stagingDir)
@@ -328,23 +357,10 @@ func (m *Manager) enqueue(id, stagingDir string, language *string, epubSHA256, d
 	defer m.mu.Unlock()
 
 	now := float64(time.Now().UnixNano()) / 1e9
-	job := &Job{
-		Kind:       KindAlign,
-		ID:         id,
-		Language:   language,
-		EPUBSHA256: epubSHA256,
-		CreatedAt:  now,
-		UpdatedAt:  &now,
-		QueuedAt:   &now,
-		State:      StateQueued,
-		Local:      local,
-		DedupKey:   dedupKey,
-	}
-	if opts != nil {
-		job.Kind = KindGenerate
-		job.Options = opts
-		job.Generation = &generate.Progress{Preview: opts.Preview}
-	}
+	job.CreatedAt = now
+	job.UpdatedAt = &now
+	job.QueuedAt = &now
+	job.State = StateQueued
 	if err := writeJobFile(stagingDir, job); err != nil {
 		return Snapshot{}, err
 	}
@@ -357,7 +373,7 @@ func (m *Manager) enqueue(id, stagingDir string, language *string, epubSHA256, d
 	m.queue = append(m.queue, id)
 	m.notifyLocked()
 	source := "upload"
-	if local != nil {
+	if job.Local != nil {
 		source = "local"
 	}
 	slog.Info("job queued", "job", id, "source", source, "queue_depth", len(m.queue))
@@ -556,6 +572,9 @@ func (m *Manager) restore() error {
 		if job.Kind == KindGenerate && (job.Options == nil || job.Generation == nil) {
 			continue
 		}
+		if job.Kind == KindTranslate && (job.TranslationOptions == nil || job.Translation == nil) {
+			continue
+		}
 		m.jobs[job.ID] = &job
 		restored = append(restored, &job)
 	}
@@ -603,7 +622,7 @@ func (m *Manager) saveLocked(job *Job, newState string) error {
 	if newState == StateRunning && job.StartedAt == nil {
 		job.StartedAt = &now
 	}
-	if newState == StateDone && job.Kind != KindGenerate {
+	if newState == StateDone && job.Kind == KindAlign {
 		if hdr, err := transcript.ReadHeader(m.ResultPath(job.ID, job.Kind)); err == nil {
 			job.Alignment = hdr.Alignment
 			job.DurationMS = hdr.DurationMS
@@ -662,6 +681,9 @@ func (m *Manager) snapshotLocked(job *Job) Snapshot {
 	if job.State == StateDone {
 		p := 100.0
 		percent = &p
+	} else if tr := job.Translation; tr != nil && tr.Paragraphs > 0 {
+		p := math.Round(float64(tr.Completed)*10000/float64(tr.Paragraphs)) / 100
+		percent = &p
 	} else if g := job.Generation; g != nil && g.Clips > 0 {
 		p := math.Round(float64(g.Completed)*10000/float64(g.Clips)) / 100
 		percent = &p
@@ -716,6 +738,7 @@ func (m *Manager) snapshotLocked(job *Job) Snapshot {
 		Kind:            job.Kind,
 		ResultType:      resultType(job.Kind),
 		Generation:      job.Generation,
+		Translation:     job.Translation,
 		ID:              job.ID,
 		State:           job.State,
 		Stage:           stage,
@@ -876,9 +899,22 @@ func (m *Manager) runGeneration(ctx context.Context, job *Job) error {
 func (m *Manager) runJob(ctx context.Context, job *Job) {
 	slog.Info("job started", "job", job.ID, "kind", job.Kind)
 	var err error
-	if job.Kind == KindGenerate {
+	switch job.Kind {
+	case KindTranslate:
+		dir := m.JobDir(job.ID)
+		err = m.cfg.OpenAI.Translate(ctx, dir, m.ResultPath(job.ID, job.Kind), *job.TranslationOptions, job.Translation.Usage, func(stage string, p generate.TranslationProgress) error {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.activeStage = stage
+			job.Translation = &p
+			now := float64(time.Now().UnixNano()) / 1e9
+			job.UpdatedAt = &now
+			m.notifyLocked()
+			return writeJobFile(dir, job)
+		})
+	case KindGenerate:
 		err = m.runGeneration(ctx, job)
-	} else {
+	default:
 		err = m.runAlignment(ctx, job)
 	}
 
@@ -907,7 +943,7 @@ func (m *Manager) runJob(ctx context.Context, job *Job) {
 	}
 	slog.Error("job failed", "job", job.ID, "err", err)
 	msg := "Unable to process book. Check the files and server logs."
-	if job.Kind == KindGenerate {
+	if job.Kind == KindGenerate || job.Kind == KindTranslate {
 		msg = err.Error()
 	}
 	job.Error = &msg

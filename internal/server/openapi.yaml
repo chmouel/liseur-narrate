@@ -3,7 +3,7 @@ info:
   title: Liseur Narrate
   version: 1.0.0
   description: |
-    Align a recording with an EPUB or generate an audiobook on a trusted network. There is no TLS.
+    Translate an EPUB, generate an audiobook or align an existing recording on a trusted network. There is no TLS.
 
     Pairing: until a client calls POST /pair, every request is allowed. The first
     POST /pair returns a token; after that, TCP requests other than /healthz,
@@ -95,6 +95,56 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Mismatch' }
         '500': { $ref: '#/components/responses/Error' }
+        '507': { $ref: '#/components/responses/Error' }
+  /jobs/translate:
+    post:
+      operationId: translateBook
+      summary: Translate an EPUB using the server's OpenAI account
+      parameters:
+        - name: language
+          in: query
+          required: true
+          description: Target language tag. Submit one job per target.
+          schema: { type: string, example: fr-FR }
+        - name: output
+          in: query
+          description: Keep all languages in one EPUB. Requires a full translation.
+          schema: { type: string, enum: [multilingual] }
+        - name: quality
+          in: query
+          schema: { type: string, enum: [fast, standard, literary], default: literary }
+        - name: preview
+          in: query
+          description: Translate opening paragraphs up to 2,500 characters and leave the rest in the source language.
+          schema: { type: integer, enum: [0, 1], default: 0 }
+        - $ref: '#/components/parameters/Wait'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [epub]
+              properties:
+                epub: { type: string, format: binary }
+                glossary:
+                  type: string
+                  format: binary
+                  description: JSON map of source terms to preferred translations, up to 64 KiB.
+      responses:
+        '202': { $ref: '#/components/responses/Status' }
+        '200':
+          description: Translated EPUB when wait=1
+          content:
+            application/epub+zip:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Unavailable' }
+        '413': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
         '507': { $ref: '#/components/responses/Error' }
   /jobs/generate:
     post:
@@ -239,9 +289,9 @@ paths:
       - $ref: '#/components/parameters/JobId'
     get:
       operationId: getTranscript
-      summary: Download the transcript, narrated EPUB or generated M4B
+      summary: Download the translated or narrated EPUB, transcript or generated M4B
       description: >-
-        Generation jobs return audio/mp4. For alignment jobs, format=epub returns a standalone EPUB 3 with word-level media
+        Translation jobs return the translated EPUB. Generation jobs return audio/mp4. For alignment jobs, format=epub returns a standalone EPUB 3 with word-level media
         overlays and the recording embedded, built on first request from the
         job's original files and reused until the job expires. Local-file jobs
         can only be exported over the Unix socket.
@@ -253,7 +303,7 @@ paths:
       responses:
         '401': { $ref: '#/components/responses/Error' }
         '200':
-          description: The generated M4B, .narrate file or narrated EPUB
+          description: The generated M4B, .narrate file, translated EPUB or narrated EPUB
           headers:
             Location:
               schema: { type: string }
@@ -337,6 +387,7 @@ components:
               queued: { type: integer, minimum: 0 }
               max_upload_bytes: { type: integer, format: int64 }
               retention_seconds: { type: integer }
+              multilingual: { type: boolean }
               paired:
                 type: boolean
                 description: True once a client has paired. TCP requests then need the token.
@@ -393,8 +444,22 @@ components:
                  speed_x, eta_seconds, wait_reason, alignment, error_code, error, links]
       properties:
         id: { type: string, pattern: '^[a-f0-9]{32}$' }
-        kind: { type: string, enum: [align, generate] }
-        result_type: { type: string, enum: [narrate, m4b] }
+        kind: { type: string, enum: [align, generate, translate] }
+        result_type: { type: string, enum: [narrate, m4b, epub] }
+        translation:
+          type: object
+          properties:
+            quality: { type: string, enum: [fast, standard, literary] }
+            preview: { type: boolean }
+            paragraphs: { type: integer }
+            completed_paragraphs: { type: integer }
+            warnings: { type: array, items: { type: string } }
+            usage:
+              type: object
+              properties:
+                input_tokens: { type: integer }
+                output_tokens: { type: integer }
+                audio_output_tokens: { type: integer }
         generation:
           type: object
           properties:
@@ -415,7 +480,7 @@ components:
           enum: [queued, running, pausing, paused, done, failed, mismatch]
         stage:
           type: [string, 'null']
-          enum: [preparing, checking, transcribing, aligning, analyzing, rendering, packaging, null]
+          enum: [preparing, checking, transcribing, aligning, studying, translating, reviewing, analyzing, rendering, packaging, null]
         language: { type: [string, 'null'] }
         epub_sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
         created_at: { type: number }
@@ -435,7 +500,7 @@ components:
           type: [number, 'null']
           minimum: 0
           maximum: 100
-          description: Audio checkpoint or completed clip progress. Only state done guarantees a result.
+          description: Audio checkpoint, completed clip or translated paragraph progress. Only state done guarantees a result.
         speed_x: { type: [number, 'null'], description: Audio seconds per elapsed second since resume. }
         eta_seconds: { type: [integer, 'null'], description: Estimated remaining transcription time excluding alignment. }
         wait_reason: { type: [string, 'null'], description: Temporary load delay. Processing resumes automatically. }

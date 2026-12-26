@@ -80,6 +80,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /pair", s.handlePair)
 	s.mux.HandleFunc("POST /jobs", s.handleCreateUpload)
 	s.mux.HandleFunc("POST /jobs/generate", s.handleGenerate)
+	s.mux.HandleFunc("POST /jobs/translate", s.handleTranslate)
 	s.mux.HandleFunc("POST /jobs/local", s.handleCreateLocal)
 	s.mux.HandleFunc("GET /jobs/{id}", s.handleStatus)
 	s.mux.HandleFunc("DELETE /jobs/{id}", s.handleDelete)
@@ -136,6 +137,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"max_upload_bytes":  MaxUploadBytes,
 		"retention_seconds": s.mgr.RetentionSeconds(),
 		"paired":            s.currentToken() != "",
+		"multilingual":      s.mgr.CanGenerate(),
 	})
 }
 
@@ -151,7 +153,7 @@ func (s *Server) handleCreateUpload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	s.upload(w, r, lang, nil)
+	s.upload(w, r, lang, nil, nil)
 }
 
 func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
@@ -171,10 +173,34 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	s.upload(w, r, nil, &opts)
+	s.upload(w, r, nil, &opts, nil)
 }
 
-func (s *Server) upload(w http.ResponseWriter, r *http.Request, lang *string, opts *generate.Options) {
+func (s *Server) handleTranslate(w http.ResponseWriter, r *http.Request) {
+	if !s.mgr.CanGenerate() {
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "Translation requires OPENAI_API_KEY on the server")
+		return
+	}
+	q := r.URL.Query()
+	for key, values := range q {
+		if len(values) != 1 || (key != "language" && key != "quality" && key != "output" && key != "preview" && key != "wait") {
+			writeError(w, http.StatusBadRequest, "invalid_request", "Expected one target language and optional quality, output, preview and wait")
+			return
+		}
+		if (key == "preview" || key == "wait") && values[0] != "0" && values[0] != "1" {
+			writeError(w, http.StatusBadRequest, "invalid_request", key+" must be 0 or 1")
+			return
+		}
+	}
+	tr := generate.TranslationOptions{Output: q.Get("output"), Language: q.Get("language"), Quality: q.Get("quality"), Preview: q.Get("preview") == "1"}
+	if err := tr.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	s.upload(w, r, nil, nil, &tr)
+}
+
+func (s *Server) upload(w http.ResponseWriter, r *http.Request, lang *string, opts *generate.Options, tr *generate.TranslationOptions) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" {
 		writeError(w, http.StatusBadRequest, "invalid_request", "Expected a multipart upload")
@@ -206,6 +232,7 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request, lang *string, op
 	}()
 
 	var total int64
+	seenGlossary := false
 	seenEPUB := false
 	seenM4B := false
 	trackCount := 0
@@ -223,6 +250,23 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request, lang *string, op
 			return
 		}
 		field := part.FormName()
+		if tr != nil {
+			if field == "glossary" && !seenGlossary {
+				seenGlossary = true
+				raw, err := io.ReadAll(io.LimitReader(part, 65537))
+				part.Close()
+				if err != nil || len(raw) > 65536 || json.Unmarshal(raw, &tr.Glossary) != nil || tr.Glossary == nil || tr.Validate() != nil {
+					writeError(w, http.StatusBadRequest, "invalid_request", "Expected a JSON map of terms to translations up to 64 KiB")
+					return
+				}
+				continue
+			}
+			if field != "epub" || seenEPUB {
+				part.Close()
+				writeError(w, http.StatusBadRequest, "invalid_request", "Expected one EPUB and optional glossary")
+				return
+			}
+		}
 		if opts != nil && field == "voices" && opts.Voices == nil {
 			raw, err := io.ReadAll(io.LimitReader(part, 65537))
 			part.Close()
@@ -329,7 +373,7 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request, lang *string, op
 		}
 	}
 
-	if !seenEPUB || (opts == nil && !seenM4B && trackCount == 0) {
+	if !seenEPUB || (opts == nil && tr == nil && !seenM4B && trackCount == 0) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "Missing recording or EPUB")
 		return
 	}
@@ -345,7 +389,14 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request, lang *string, op
 	}
 	epubDigest := hex.EncodeToString(epubHasher.Sum(nil))
 	var snap jobs.Snapshot
-	if opts != nil {
+	if tr != nil {
+		key := dedupKey(nil, epubDigest, tr)
+		// Different Sync readers must be able to cancel and collect their own job.
+		if tr.Output == "multilingual" {
+			key = ""
+		}
+		snap, err = s.mgr.EnqueueTranslation(id, staging, epubDigest, key, *tr)
+	} else if opts != nil {
 		key := dedupKey(nil, epubDigest, opts)
 		snap, err = s.mgr.EnqueueGeneration(id, staging, epubDigest, key, *opts)
 	} else {
@@ -640,11 +691,14 @@ func (s *Server) serveResult(w http.ResponseWriter, r *http.Request, id string, 
 		if !wait || !jobs.IsActive(snap.State) || s.mgr.Stopping() {
 			switch snap.State {
 			case jobs.StateDone:
-				if format == "epub" {
+				if format == "epub" && snap.Kind == jobs.KindAlign {
 					s.serveNarrated(w, r, snap.ID)
 					return
 				}
-				if snap.Kind == jobs.KindGenerate {
+				if snap.Kind == jobs.KindTranslate {
+					w.Header().Set("Content-Type", "application/epub+zip")
+					w.Header().Set("Content-Disposition", `attachment; filename="translated.epub"`)
+				} else if snap.Kind == jobs.KindGenerate {
 					w.Header().Set("Content-Type", "audio/mp4")
 					w.Header().Set("Content-Disposition", `attachment; filename="book.m4b"`)
 				} else {

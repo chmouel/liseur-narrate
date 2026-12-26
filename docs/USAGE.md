@@ -2,6 +2,23 @@
 
 ## Setup
 
+From a checkout, run `docker compose up -d --build` to build the image with
+FFmpeg and ONNX Runtime. Export `OPENAI_API_KEY` first to enable translation
+and audiobook generation. Leave it unset for alignment alone. Compose binds
+to localhost by default. Keep the HTTP server on a trusted network.
+
+To run from source, use Go 1.26 or later. Install FFmpeg with ffprobe for
+audio jobs. From the repository root, run
+
+```sh
+go build -o liseur-narrate ./cmd/liseur-narrate
+./liseur-narrate serve
+```
+
+For alignment, the first job in a language downloads its QuartzNet model.
+Set `LISEUR_ALLOW_DOWNLOAD=0` to work offline with previously cached models.
+The [design notes](DESIGN.md) list supported languages.
+
 Install ONNX Runtime (and optionally pre-seed French and English QuartzNet models):
 
 ```sh
@@ -34,7 +51,7 @@ Flags:
 - `--cpu-limit` (default `90`, `0` disables): Pause chunk scheduling above system CPU busy percent
 - `--retention` (default `24h`): Retention duration for finished, failed, and mismatched jobs. Paused jobs never expire; resume or delete them yourself
 - `--language` (optional): Default fallback language code (e.g. `fr`, `en`, `it`, `es`)
-- `--text-model` (default `gpt-6-luna`) for character analysis via OpenAI Responses
+- `--text-model` (default `gpt-6-luna`) for translation and character analysis via OpenAI Responses
 - `--audio-model` (default `gpt-audio-1.5`) for WAV speech via OpenAI Chat Completions
 - `--narration-instruction` (optional) for delivery guidance shared by all speakers
 - `--allow-download` (default `true`, env `LISEUR_ALLOW_DOWNLOAD=0` disables): Download missing language models on demand
@@ -48,6 +65,7 @@ Endpoints:
 - `GET /openapi.yaml`
 - `POST /pair` (first caller gets the pairing token; later calls get `409 already_paired`)
 - `POST /jobs` (multipart fields: `epub` + `m4b`, or `epub` + repeated `tracks`; optional `?language=fr-FR&wait=1`)
+- `POST /jobs/translate` (multipart `epub` and optional `glossary` JSON file, required `?language=fr`)
 - `POST /jobs/generate` (multipart `epub` and optional `voices` JSON file)
 - `POST /jobs/local` (Unix socket only; JSON body `{"epub":"...","m4b":"..."}` or `{"epub":"...","tracks":[...]}`)
 - `GET /jobs/{id}`
@@ -71,12 +89,74 @@ submission starts a fresh job.
 A new job is refused with `507 insufficient_storage` when accepting it would
 leave less than 1 GiB free on the data disk.
 
+## Translate an EPUB
+
+Set `OPENAI_API_KEY` on the server. Translation sends book text to OpenAI
+and uses your paid API account. Choose one target language per job.
+The model uses the EPUB language and the source text to identify the original
+language. Translation works independently of the speech models.
+
+```sh
+scripts/translate -l fr --preview Book.epub
+scripts/translate -l fr Book.epub
+scripts/translate -l pt-BR --quality standard -o Portuguese.epub Book.epub
+printf '%s\n' '{"The Watch":"La Garde","Blackwood":"Blackwood"}' > glossary.json
+scripts/translate -l fr --glossary glossary.json -o Custom.epub Book.epub
+scripts/translate --job JOB_ID -o Book-fr.epub
+```
+
+The helper needs Bash, curl and jq. It reads `LISEUR_NARRATE_URL` and
+`LISEUR_NARRATE_TOKEN` or accepts `--server` and `--token-file`.
+Use `--multilingual` (API `output=multilingual`) to keep the original and translations in one EPUB 3. Pass the result back with another target to add a language. Readers without rendition selection open the original. This mode requires a full translation.
+
+The default output is `Book-fr.epub`. A paid preview translates only the
+opening complete paragraphs that fit in 2,500 characters, including titles
+and formatting markers. The rest of `Book-fr-preview.epub` stays in the
+original language. A full job starts from the original book.
+
+| Quality | How it translates |
+| --- | --- |
+| `fast` | Drafts groups of paragraphs with nearby text for context. |
+| `standard` | Also samples the book for style, tracks characters and keeps a glossary and a running summary. |
+| `literary` (default) | Also reviews each passage against the source, applies corrections and flags inconsistent terms and repeated passages. |
+
+Use a UTF-8 EPUB 2 or 3 with XHTML chapters. Signed, encrypted and
+already narrated books are unsupported. A single paragraph can be up to 32,000 bytes. The translator processes chapter
+text, navigation labels and titles. Images, scripts and code are left alone.
+Review the result before recording an audiobook. A translation can still
+miss details, and grammatical inflections can trigger glossary warnings.
+
+To use the API, upload the EPUB and optionally a JSON map of preferred
+translations (up to 64 KiB). Add `wait=1` to download the EPUB directly.
+Otherwise the server returns the job ID.
+
+```sh
+url=http://127.0.0.1:8765
+curl -fsS -F epub=@Book.epub -F glossary=@glossary.json \
+  "$url/jobs/translate?language=fr&quality=literary&preview=1"
+```
+
+Status and events report `kind: translate` and `result_type: epub`. The
+`translation` object includes paragraph counts, warnings and cumulative
+token usage. Download from `GET /jobs/{id}/result` with or without
+`?format=epub`. Stop and resume with the same job ID.
+
+```sh
+id=JOB_ID
+curl -fsS -X POST "$url/jobs/$id/pause"
+curl -fsS -X POST "$url/jobs/$id/resume"
+scripts/translate --job "$id" -o Book-fr.epub
+```
+
+Each job keeps its guide, drafts and editorial corrections in its
+`translation/` directory. Resume reuses completed requests with matching
+inputs and model. Changing the server's text model can repeat paid work.
+Delete the job to remove these files before expiry.
+
 ## Generate an audiobook
 
-Set `OPENAI_API_KEY` in the server environment before starting it. In Compose,
-add `OPENAI_API_KEY: ${OPENAI_API_KEY}` under the service's `environment` and
-export the key on the host. Anyone who can submit jobs can spend money on that
-account. Keep the server private. Alignment works without a key.
+Set `OPENAI_API_KEY` in the server environment before starting it.
+Anyone who can submit jobs can spend money on that account. Keep the server private. Alignment works without a key.
 
 The server sends book text to OpenAI. Previews also incur charges. Listen to a
 preview of up to 500 words or 2,500 characters before generating a whole book.
