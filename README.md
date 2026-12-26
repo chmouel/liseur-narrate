@@ -15,6 +15,9 @@ tracks in order) and it gives you back one of two things:
 If you only have the EPUB, liseur-narrate can use OpenAI to read it aloud
 and save a chaptered `.m4b` with a narrator and character voices.
 
+With `--multilingual`, liseur-narrate keeps the original EPUB 3 book and
+its translations in one multi-rendition file.
+
 Your original EPUB and recording are never modified. Liseur Sync explains
 [why it keeps them separate](https://chmouel.github.io/liseur-sync/narrate/#why-separate).
 
