@@ -27,7 +27,7 @@ func sibling(name, lang string) string {
 	return path.Join(path.Dir(name), "liseur-"+lang+"-"+path.Base(name))
 }
 
-func (b *Translation) Multilingual(a *Archive, target string) error {
+func (b *Translation) multilingual(a *Archive, target string) error {
 	raw, err := a.Read("META-INF/container.xml")
 	if err != nil {
 		return err
@@ -41,11 +41,8 @@ func (b *Translation) Multilingual(a *Archive, target string) error {
 	if xml.Unmarshal(raw, &c) != nil || len(c.Roots) == 0 || c.Roots[0].Package != a.OPF || len(c.Roots) >= 32 {
 		return errors.New("unsupported EPUB container")
 	}
-	var pkg struct {
-		Version string `xml:"version,attr"`
-	}
-	if xml.Unmarshal(b.docs[0].raw, &pkg) != nil || !strings.HasPrefix(pkg.Version, "3.") {
-		return errors.New("multilingual export requires EPUB 3")
+	if b.upgrade != nil && len(c.Roots) != 1 {
+		return errors.New("cannot upgrade a multi-package EPUB 2")
 	}
 	if len(c.Roots) > 1 {
 		if len(c.Links) != 1 || c.Links[0].Href != mapping || a.Resolve(mapping) == "" {
@@ -129,7 +126,11 @@ func (a *Archive) renditionDoc(raw []byte, name, lang string, linear bool, docs 
 				}
 				lo, hi := start+idx[4]+1, start+idx[5]-1
 				u, err := url.Parse(html.UnescapeString(string(raw[lo:hi])))
-				if err != nil || u.IsAbs() || u.Host != "" || u.Path == "" || docs[a.Resolve(path.Join(path.Dir(name), u.Path))] == nil {
+				if err != nil || u.IsAbs() || u.Host != "" || u.Path == "" {
+					continue
+				}
+				file := path.Join(path.Dir(name), u.Path)
+				if docs[file] == nil && docs[a.Resolve(file)] == nil {
 					continue
 				}
 				u.Path = sibling(u.Path, lang)
@@ -178,6 +179,9 @@ func (b *Translation) writeRenditions(a *Archive, w io.Writer, translated map[st
 	m.WriteString(`<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><meta name="epub.multiple.renditions.version" content="1.0"/></head><body><nav epub:type="resource-map">`)
 	replaced := map[string][]byte{"META-INF/container.xml": container.Bytes()}
 	extra := map[string][]byte{}
+	if u := b.upgrade; u != nil {
+		translated[u.nav] = u.source
+	}
 	for _, doc := range b.docs {
 		name := doc.name
 		src, ids, err := a.renditionDoc(doc.raw, name, "", b.linear[name], translated)
@@ -188,11 +192,27 @@ func (b *Translation) writeRenditions(a *Archive, w io.Writer, translated map[st
 		if err != nil {
 			return err
 		}
+		if u := b.upgrade; u != nil && name == u.ncx {
+			// The original NCX must match the repaired package identifier.
+			for _, edit := range doc.edits {
+				if u.uid != "" && edit.id == 0 && edit.value == b.edition {
+					src = bytes.Join([][]byte{src[:edit.start], []byte(html.EscapeString(u.uid)), src[edit.end:]}, nil)
+					break
+				}
+			}
+			extra[u.nav] = u.source
+			extra[sibling(u.nav, target)], err = navigation(dst, target)
+			if err != nil {
+				return err
+			}
+		}
 		extra[sibling(name, target)] = dst
+		if b.linear[name] || b.upgrade != nil {
+			replaced[name] = src
+		}
 		if !b.linear[name] {
 			continue
 		}
-		replaced[name] = src
 		for _, id := range append([]string{""}, ids...) {
 			m.WriteString("<ul>")
 			for i, r := range roots {

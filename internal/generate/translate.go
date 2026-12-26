@@ -241,14 +241,9 @@ func (c Client) Translate(ctx context.Context, dir, output string, opts Translat
 		return err
 	}
 	defer a.Close()
-	book, err := a.PrepareTranslation(opts.Language)
+	book, err := a.PrepareTranslation(opts.Language, opts.Output == "multilingual")
 	if err != nil {
 		return err
-	}
-	if opts.Output == "multilingual" {
-		if err := book.Multilingual(a, opts.Language); err != nil {
-			return err
-		}
 	}
 	src := book.Paragraphs
 	lines := make([]string, len(src))

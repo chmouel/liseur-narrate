@@ -23,7 +23,7 @@ func TestTranslationRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	b, err := a.PrepareTranslation("fr")
+	b, err := a.PrepareTranslation("fr", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,11 +191,8 @@ func TestAddRenditions(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer a.Close()
-		b, err := a.PrepareTranslation(lang)
+		b, err := a.PrepareTranslation(lang, true)
 		if err != nil {
-			t.Fatal(err)
-		}
-		if err := b.Multilingual(a, lang); err != nil {
 			t.Fatal(err)
 		}
 		var lines []string
@@ -223,8 +220,7 @@ func TestAddRenditions(t *testing.T) {
 			t.Fatalf("%s: %s %v", file, raw, err)
 		}
 	}
-	b, err := a.PrepareTranslation("fr")
-	if err != nil || b.Multilingual(a, "fr") == nil {
+	if _, err := a.PrepareTranslation("fr", true); err == nil {
 		t.Fatal("duplicate language")
 	}
 }

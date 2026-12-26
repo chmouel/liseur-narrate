@@ -18,6 +18,7 @@ import (
 // paragraphs with markers between text runs, never tags or link destinations.
 type Translation struct {
 	renditions   []rendition
+	upgrade      *epub2Upgrade
 	linear       map[string]bool
 	Language     string
 	Paragraphs   []TextBlock
@@ -58,7 +59,35 @@ func (b TextBlock) Parts(translated string) ([]string, error) {
 	return marker.Split(translated, -1), nil
 }
 
-func (a *Archive) PrepareTranslation(target string) (*Translation, error) {
+type translationPackage struct {
+	Version string `xml:"version,attr"`
+	Meta    []struct {
+		Name     string `xml:"name,attr"`
+		Content  string `xml:"content,attr"`
+		Property string `xml:"property,attr"`
+	} `xml:"metadata>meta"`
+	Identifiers []struct {
+		ID    string `xml:"id,attr"`
+		Value string `xml:",chardata"`
+	} `xml:"metadata>identifier"`
+	Identifier string `xml:"unique-identifier,attr"`
+	Language   string `xml:"metadata>language"`
+	Items      []struct {
+		ID      string `xml:"id,attr"`
+		Href    string `xml:"href,attr"`
+		Media   string `xml:"media-type,attr"`
+		Overlay string `xml:"media-overlay,attr"`
+	} `xml:"manifest>item"`
+	Spine struct {
+		TOC  string `xml:"toc,attr"`
+		Refs []struct {
+			ID     string `xml:"idref,attr"`
+			Linear string `xml:"linear,attr"`
+		} `xml:"itemref"`
+	} `xml:"spine"`
+}
+
+func (a *Archive) PrepareTranslation(target string, multilingual bool) (*Translation, error) {
 	if target == "" || strings.ContainsAny(target, "\"'&<>") {
 		return nil, errors.New("invalid translation language")
 	}
@@ -69,20 +98,7 @@ func (a *Archive) PrepareTranslation(target string) (*Translation, error) {
 	if err != nil {
 		return nil, err
 	}
-	var pkg struct {
-		Identifier string `xml:"unique-identifier,attr"`
-		Language   string `xml:"metadata>language"`
-		Items      []struct {
-			ID      string `xml:"id,attr"`
-			Href    string `xml:"href,attr"`
-			Media   string `xml:"media-type,attr"`
-			Overlay string `xml:"media-overlay,attr"`
-		} `xml:"manifest>item"`
-		Spine []struct {
-			ID     string `xml:"idref,attr"`
-			Linear string `xml:"linear,attr"`
-		} `xml:"spine>itemref"`
-	}
+	var pkg translationPackage
 	dec := xml.NewDecoder(bytes.NewReader(raw))
 	dec.Entity = xml.HTMLEntity
 	if dec.Decode(&pkg) != nil {
@@ -117,7 +133,7 @@ func (a *Archive) PrepareTranslation(target string) (*Translation, error) {
 	}
 	var order []string
 	book.linear = map[string]bool{}
-	for _, ref := range pkg.Spine {
+	for _, ref := range pkg.Spine.Refs {
 		if name := names[ref.ID]; name != "" {
 			order = append(order, name)
 			if ref.Linear != "no" {
@@ -127,6 +143,15 @@ func (a *Archive) PrepareTranslation(target string) (*Translation, error) {
 	}
 	if len(order) == 0 {
 		return nil, errors.New("EPUB has no text chapters")
+	}
+	if multilingual && pkg.Version != "2.0" && !strings.HasPrefix(pkg.Version, "3.") {
+		return nil, errors.New("multilingual export requires EPUB 2 or 3")
+	}
+	if multilingual && pkg.Version == "2.0" {
+		book.upgrade, raw, err = a.prepareUpgrade(pkg, raw, target)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := book.scan(a.OPF, raw, "opf", target); err != nil {
 		return nil, err
@@ -149,7 +174,18 @@ func (a *Archive) PrepareTranslation(target string) (*Translation, error) {
 		if ncx[name] {
 			kind = "ncx"
 		}
+		if book.upgrade != nil && kind == "xhtml" {
+			raw, err = upgradeXHTML(raw)
+			if err != nil {
+				return nil, err
+			}
+		}
 		if err := book.scan(name, raw, kind, target); err != nil {
+			return nil, err
+		}
+	}
+	if multilingual {
+		if err := book.multilingual(a, target); err != nil {
 			return nil, err
 		}
 	}
