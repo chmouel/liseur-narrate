@@ -2,159 +2,79 @@
 
 # liseur-narrate
 
-liseur-narrate listens to an audiobook and finds where each word lands in the
-ebook. Give it an EPUB and its recording (one `.m4b`, or `.mp3`/`.ogg`/`.opus`
-tracks in order) and it gives you back one of two things:
-
-- a `.narrate` timing file, which [Liseur Sync](https://github.com/chmouel/liseur-sync)
-  uses to highlight passages as you listen and to keep your reading and
-  listening positions in step;
-- a standalone EPUB 3 with the audio inside and word-by-word highlighting,
-  which plays read-along in Liseur, Thorium and other EPUB 3 readers.
-
-If you only have the EPUB, liseur-narrate can use OpenAI to read it aloud
-and save a chaptered `.m4b` with a narrator and character voices.
+Turn an EPUB into a translated book or a chaptered audiobook. You can read
+the translation first, then have the narrator record that edition. If you
+already own the recording, liseur-narrate can match it to the text and
+highlight each word as you listen.
 
 With `--multilingual`, liseur-narrate keeps the original EPUB 3 book and
 its translations in one multi-rendition file.
 
-Your original EPUB and recording are never modified. Liseur Sync explains
-[why it keeps them separate](https://chmouel.github.io/liseur-sync/narrate/#why-separate).
+## Run the server
 
-It is a small Go server. Speech recognition runs on the CPU with ONNX Runtime
-and QuartzNet models, so you need no GPU, Python or Node.js.
-
-## Run it with Docker Compose
-
-This is the easy way: FFmpeg and ONNX Runtime come with the image.
+From a checkout, export `OPENAI_API_KEY` in your shell and start the server.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/chmouel/liseur-narrate/main/compose.yaml
-docker compose up -d
-curl http://127.0.0.1:8765/healthz
+docker compose up -d --build
+curl -fsS http://127.0.0.1:8765/healthz
 ```
 
-The first alignment in a new language downloads that language's model (about
-76 MB) into the `narrate-models` volume. Jobs and their checkpoints live in
-`narrate-data`, so a restart picks up where it stopped.
+Translation and audiobook generation send book text to OpenAI and charge
+your API account, including previews. Keep the server private. Anyone who
+can submit jobs can spend money on that account.
 
-Without Compose:
+The scripts below use Bash, curl and jq. They save new files in the current
+directory and leave your originals alone.
+
+## Translate a book
 
 ```sh
-docker run --rm -p 127.0.0.1:8765:8765 \
-  -v narrate-data:/data \
-  -v narrate-models:/data/cache/liseur-narrate \
-  ghcr.io/chmouel/liseur-narrate:latest serve --bind 0.0.0.0 --port 8765
+scripts/translate --language fr --preview Book.epub
+scripts/translate --language fr Book.epub
 ```
 
-To align books fully offline, put the models in `/data/cache/liseur-narrate/models/`
-(or mount one at `/model` with `-e LISEUR_MODEL_DIR=/model`) and set
-`-e LISEUR_ALLOW_DOWNLOAD=0`.
+Read the opening in `Book-fr-preview.epub` before translating the whole book.
+The full translation goes into `Book-fr.epub`, with the illustrations, links
+and chapter layout from the original.
 
-## Build from source
-
-You need Go 1.26 or later, FFmpeg with ffprobe, and the ONNX Runtime shared
-library. `scripts/setup ort` fetches the library for you.
-
-```sh
-scripts/setup ort
-go build -o liseur-narrate ./cmd/liseur-narrate
-./liseur-narrate serve --bind 127.0.0.1 --port 8765
-```
-
-Models download on first use, are checked against their SHA-256, and stay in
-`${XDG_CACHE_HOME:-~/.cache}/liseur-narrate/models/`. Run `scripts/setup` to
-fetch French and English up front.
+By default, the translator samples the book to learn the narrator's style
+and how the characters speak. It checks each draft against the original.
+You can [choose a faster pass or supply a glossary](docs/USAGE.md#translate-an-epub)
+for names and terms you want translated a particular way.
 
 ## Generate an audiobook
 
-Set `OPENAI_API_KEY` in the server environment. Generation sends the text to
-OpenAI and uses your paid API account. Try a preview of up to 500 words or
-2,500 characters before recording the whole book.
-
 ```sh
-scripts/audiobook --language fr-FR --preview Book.epub
-scripts/audiobook --language fr-FR Book.epub
+scripts/audiobook --preview Book-fr.epub
+scripts/audiobook Book-fr.epub
 ```
 
-Use `--single-voice` for one narrator. The [usage guide](docs/USAGE.md#generate-an-audiobook)
-covers voice choices, Docker setup and resuming a job.
+The narrator reads the text as written. Characters get their own voices,
+or you can use `--single-voice` for one reader throughout. The result is a
+chaptered `Book-fr.m4b`. The [audiobook guide](docs/USAGE.md#generate-an-audiobook)
+covers casting and resuming a recording.
 
-## Narrate a book
-
-`scripts/narrate` does the whole round trip: it uploads the book and the
-recording, shows progress and saves `Book-narrated.epub` in the current
-directory.
+## Read along
 
 ```sh
-scripts/narrate Book.epub Book.m4b
-scripts/narrate -l fr Book.epub tracks/
+scripts/narrate Book-fr.epub Book-fr.m4b
 ```
 
-It stops before uploading anything the export would reject. Given an EPUB 2
-book, it offers to convert a copy to EPUB 3 with calibre's `ebook-convert`
-first; `--convert` says yes up front, for scripts. Run
-`scripts/narrate --help` for the other options.
+Open `Book-fr-narrated.epub` in Liseur, Thorium or another EPUB 3 reader
+with media overlay support. The recording travels with the book.
+[Liseur Sync](https://github.com/chmouel/liseur-sync) can also keep the
+files separate and use a small `.narrate` file to sync your reading and
+listening positions.
 
-With plain curl, ask for the `.narrate` file:
+Alignment runs on your CPU without an OpenAI key. It downloads a speech
+model the first time you use a language. The [usage guide](docs/USAGE.md)
+covers offline setup, pairing, running from source and the HTTP API.
 
-```sh
-curl -fS \
-  -F 'm4b=@Book.m4b' \
-  -F 'epub=@Book.epub' \
-  'http://127.0.0.1:8765/jobs?language=fr&wait=1' \
-  -o Book.narrate
-```
+## Credits
 
-Then fetch `/jobs/<id>/result?format=epub` for the narrated EPUB. The
-[usage guide](docs/USAGE.md#narrated-epub) covers that endpoint and the rest
-of the API.
+[Storyteller](https://storyteller-platform.dev/) trained and published the
+QuartzNet models under CC BY 4.0. Its aligner inspired the approach
+[described here](docs/DESIGN.md). [BookOrbit](https://github.com/bookorbit/bookorbit)
+inspired the narrated EPUB export.
 
-## Use it from Liseur Sync
-
-Sync's own Compose setup already runs this server, so there is nothing to do
-there. To run it on a faster computer instead, start it with
-`LISEUR_NARRATE_BIND=0.0.0.0 docker compose up -d`. Then open
-**Settings → Administration → Narration** in Liseur Sync, enter
-`http://that-computer:8765`, save and restart Sync. The
-[Sync deployment guide](https://github.com/chmouel/liseur-sync/blob/main/docs/deployment.md#narration-server)
-has the details.
-
-The server speaks plain HTTP. Only bind it to `0.0.0.0` on a network you
-trust.
-
-### Pairing
-
-The first time Liseur Sync connects, it asks the server for a secret token
-and sends it with every request from then on. After that the server refuses
-any other client over TCP. Until something pairs, the server stays open, so
-curl works as above. Requests over the Unix socket never need the token.
-
-To pair with a different client, stop the server, delete the `pairing-token`
-file in the jobs folder (`/data/liseur-narrate/jobs/` in Docker,
-`~/.local/share/liseur-narrate/jobs/` otherwise) and start it again.
-
-## Models
-
-The server runs the QuartzNet 15×5 ONNX models that the Storyteller project
-publishes on Hugging Face under CC-BY-4.0. It has verified checksums for
-French, English, Italian, Spanish, German, Portuguese, Catalan, Polish,
-Russian, Arabic, Faroese, Armenian, Icelandic, Japanese, Kazakh, Maltese and
-Chinese. [docs/DESIGN.md](docs/DESIGN.md) lists each model and describes the
-`.narrate` format; [docs/USAGE.md](docs/USAGE.md) covers server flags and the
-HTTP API.
-
-## Thanks
-
-[Storyteller](https://storyteller-platform.dev/) made this possible. Its
-team trained and published the QuartzNet models this server runs, and its
-aligner, `@storyteller/align`, showed how far CTC forced alignment alone can
-go. Much of the approach here follows its lead.
-
-[BookOrbit](https://github.com/bookorbit/bookorbit) builds EPUB 3 Media
-Overlay editions from a plain EPUB and its audiobook. Seeing that work in a
-reading app is what led to the narrated EPUB export here.
-
-## License
-
-MIT, see [LICENSE](LICENSE).
+[MIT license](LICENSE)

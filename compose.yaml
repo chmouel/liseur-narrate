@@ -6,6 +6,7 @@ services:
       - "${LISEUR_NARRATE_BIND:-127.0.0.1}:8765:8765"
     environment:
       LISEUR_ALLOW_DOWNLOAD: "1"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     volumes:
       - narrate-data:/data
       - narrate-models:/data/cache/liseur-narrate
