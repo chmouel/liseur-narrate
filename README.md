@@ -1,3 +1,7 @@
+> [!WARNING]
+> This has been merged back directly into [liseur-sync](https://github.com/chmouel/liseur-sync). Please use that repository instead.
+> if you need multiple servers, you can run multiple instances of liseur-sync and specify in settings.
+
 <p align="center"><img src="docs/brand/icon.png" alt="" width="128" height="128"></p>
 
 # liseur-narrate
